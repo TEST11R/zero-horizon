@@ -2,6 +2,8 @@
 //! No private Git dependencies enter the default Terminal build.
 use mini_horizon_canonical_runtime::gateway::{ClientCall, Denial, Node, Session};
 #[cfg(feature = "native-durable")]
+mod snapshot_delta;
+#[cfg(feature = "native-durable")]
 pub mod native_snapshot;
 pub mod local;
 #[cfg(feature = "platform-gateway")]

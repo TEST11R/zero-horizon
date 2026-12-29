@@ -39,11 +39,26 @@ pub struct SnapshotWitness {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeltaHead {
+    parent_revision: u64,
+    parent_head_digest: [u8; 32],
+    patch_len: usize,
+    patch_digest: [u8; 32],
+    depth: u8,
+}
+const DELTA_MAGIC: &[u8; 8] = b"ZHNSDB02";
+const DELTA_HEAD_LEN: usize = HEAD_LEN + 8 + 32 + 8 + 32 + 1;
+const MAX_DEPTH: u8 = 64;
+const DELTA_STRIDE: u64 = (crate::snapshot_delta::MAX_DELTA_BYTES.div_ceil(CHUNK) + 1) as u64;
+const DELTA_SLOTS: u64 = MAX_CHUNKS as u64 / DELTA_STRIDE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Head {
     revision: u64,
     sequence: u64,
     len: usize,
     digest: [u8; 32],
+    delta: Option<DeltaHead>,
 }
 
 impl Head {
@@ -64,30 +79,63 @@ impl Head {
             sequence: record.sequence,
             len: record.payload.len(),
             digest: record.digest,
+            delta: None,
         })
     }
     fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(HEAD_LEN);
-        b.extend_from_slice(MAGIC);
+        let mut b = Vec::with_capacity(DELTA_HEAD_LEN);
+        b.extend_from_slice(if self.delta.is_some() {
+            DELTA_MAGIC
+        } else {
+            MAGIC
+        });
         b.extend_from_slice(&self.revision.to_be_bytes());
         b.extend_from_slice(&self.sequence.to_be_bytes());
         b.extend_from_slice(&(self.len as u64).to_be_bytes());
         b.extend_from_slice(&self.digest);
+        if let Some(d) = self.delta {
+            b.extend_from_slice(&d.parent_revision.to_be_bytes());
+            b.extend_from_slice(&d.parent_head_digest);
+            b.extend_from_slice(&(d.patch_len as u64).to_be_bytes());
+            b.extend_from_slice(&d.patch_digest);
+            b.push(d.depth);
+        }
         b
     }
     fn decode(b: &[u8]) -> Result<Self, SnapshotError> {
-        if b.len() != HEAD_LEN || &b[..8] != MAGIC {
-            return Err(SnapshotError::Malformed);
-        }
+        let incremental = match b.len() {
+            HEAD_LEN if &b[..8] == MAGIC => false,
+            DELTA_HEAD_LEN if &b[..8] == DELTA_MAGIC => true,
+            _ => return Err(SnapshotError::Malformed),
+        };
         let number =
             |a: usize| u64::from_be_bytes(b[a..a + 8].try_into().expect("validated head length"));
         let h = Self {
             revision: number(8),
             sequence: number(16),
             len: usize::try_from(number(24)).map_err(|_| SnapshotError::Limit)?,
-            digest: b[32..].try_into().expect("validated head length"),
+            digest: b[32..64].try_into().expect("validated head length"),
+            delta: if incremental {
+                Some(DeltaHead {
+                    parent_revision: number(64),
+                    parent_head_digest: b[72..104].try_into().expect("validated head length"),
+                    patch_len: usize::try_from(number(104)).map_err(|_| SnapshotError::Limit)?,
+                    patch_digest: b[112..144].try_into().expect("validated head length"),
+                    depth: b[144],
+                })
+            } else {
+                None
+            },
         };
         if h.revision == 0 || h.sequence == 0 || !(1..=MAX_PAYLOAD_BYTES).contains(&h.len) {
+            return Err(SnapshotError::Malformed);
+        }
+        if let Some(d) = h.delta
+            && (d.parent_revision == 0
+                || d.parent_revision >= h.revision
+                || !(1..=crate::snapshot_delta::MAX_DELTA_BYTES).contains(&d.patch_len)
+                || !(1..=MAX_DEPTH).contains(&d.depth))
+        {
             return Err(SnapshotError::Malformed);
         }
         Ok(h)
@@ -101,24 +149,48 @@ impl Head {
             head_version: version,
         }
     }
+    fn depth(&self) -> u8 {
+        self.delta.map_or(0, |d| d.depth)
+    }
+    fn stored_len(&self) -> usize {
+        self.delta.map_or(self.len, |d| d.patch_len)
+    }
     fn chunks(&self) -> usize {
-        self.len.div_ceil(CHUNK)
+        self.stored_len().div_ceil(CHUNK)
+    }
+    // Reserve the unused revision-zero full-record range (rows 2..8193).
+    // A repeated slot is never overwritten: exact revision keys and the
+    // native insert fence refuse collisions until authorized retirement.
+    fn metadata_row(revision: u64) -> Result<u64, SnapshotError> {
+        if revision == 0 {
+            return Err(SnapshotError::Malformed);
+        }
+        Ok(2 + (revision % DELTA_SLOTS) * DELTA_STRIDE)
+    }
+    fn metadata_key(revision: u64) -> String {
+        format!("@zh-snapshot/v2/manifest/{revision}")
     }
     fn row(&self, index: usize) -> Result<u64, SnapshotError> {
         if index >= self.chunks() {
             return Err(SnapshotError::Limit);
         }
-        // Distinct immutable ranges per nonzero revision; row 1 is the head.
-        self.revision
+        if self.delta.is_some() {
+            return Self::metadata_row(self.revision)?
+                .checked_add(index as u64 + 1)
+                .ok_or(SnapshotError::Limit);
+        }
+        let row = self
+            .revision
             .checked_mul(MAX_CHUNKS as u64)
             .and_then(|n| n.checked_add(index as u64 + 2))
-            .ok_or(SnapshotError::Limit)
+            .ok_or(SnapshotError::Limit)?;
+        Ok(row)
     }
     fn chunk_key(&self, index: usize) -> String {
-        format!("@zh-snapshot/v1/{}/{index}", self.revision)
+        let version = if self.delta.is_some() { "v2" } else { "v1" };
+        format!("@zh-snapshot/{version}/{}/{index}", self.revision)
     }
 }
-
 fn record_digest(revision: u64, sequence: u64, payload: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     // Exact existing Mini Horizon DurableRecord digest contract.
@@ -205,10 +277,12 @@ impl NativeSnapshot {
         }
         Ok(Some((version, Head::decode(&bytes)?)))
     }
-    fn read_chunks(&self, h: Head, req: &mut Requests) -> Result<Vec<u8>, SnapshotError> {
-        // The existing signed projection route pages physical rows without
-        // rescanning preceding revisions. Pin one generation for the whole
-        // read and verify it again before returning any payload.
+    fn read_stored(
+        &self,
+        h: Head,
+        snapshot: &libssdb::client::ProjectionSnapshot<'_>,
+        req: &mut Requests,
+    ) -> Result<Vec<u8>, SnapshotError> {
         let ep = self.session.endpoint();
         let max_rows = ((ep.output_bytes as usize).saturating_sub(64) / (CHUNK + 256))
             .max(1)
@@ -217,11 +291,7 @@ impl NativeSnapshot {
         if max_rows == 0 {
             return Err(SnapshotError::Limit);
         }
-        let snapshot = self
-            .session
-            .projection_snapshot(req.next()?)
-            .map_err(|_| SnapshotError::Unavailable)?;
-        let mut out = Vec::with_capacity(h.len);
+        let mut out = Vec::with_capacity(h.stored_len());
         let mut index = 0;
         let mut after = h.row(0)?.checked_sub(1).ok_or(SnapshotError::Malformed)?;
         while index < h.chunks() {
@@ -239,7 +309,7 @@ impl NativeSnapshot {
                 let [Scalar::Text(key), Scalar::Bytes(value)] = row.values.as_slice() else {
                     return Err(SnapshotError::Malformed);
                 };
-                let expected = (h.len - out.len()).min(CHUNK);
+                let expected = (h.stored_len() - out.len()).min(CHUNK);
                 if key != &h.chunk_key(index) || value.len() != expected {
                     return Err(SnapshotError::Malformed);
                 }
@@ -251,34 +321,99 @@ impl NativeSnapshot {
                 return Err(SnapshotError::Malformed);
             }
         }
-        snapshot
-            .verify_current(req.next()?)
-            .map_err(|_| SnapshotError::Stale)?;
-        if out.len() != h.len || record_digest(h.revision, h.sequence, &out) != h.digest {
+        if out.len() != h.stored_len() {
+            return Err(SnapshotError::Malformed);
+        }
+        if let Some(delta) = h.delta {
+            let digest: [u8; 32] = Sha256::digest(&out).into();
+            if digest != delta.patch_digest {
+                return Err(SnapshotError::Malformed);
+            }
+        } else if record_digest(h.revision, h.sequence, &out) != h.digest {
             return Err(SnapshotError::Malformed);
         }
         Ok(out)
     }
-    /// Read only a snapshot matching independently current evidence.
-    /// A missing head is never interpreted as empty recovered state.
-    pub fn recover(&self, expected: SnapshotWitness) -> Result<DurableRecord, SnapshotError> {
+
+    fn read_chunks(&self, h: Head, req: &mut Requests) -> Result<Vec<u8>, SnapshotError> {
+        let snapshot = self
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        let payload = self.reconstruct(h, &snapshot, req)?;
+        snapshot
+            .verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        Ok(payload)
+    }
+
+    fn reconstruct(
+        &self,
+        h: Head,
+        view: &libssdb::client::ProjectionSnapshot<'_>,
+        req: &mut Requests,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        let stored = self.read_stored(h, view, req)?;
+        let Some(d) = h.delta else { return Ok(stored) };
+        let (_, key, bytes) = self
+            .read(Head::metadata_row(d.parent_revision)?, req)?
+            .ok_or(SnapshotError::Missing)?;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if key != Head::metadata_key(d.parent_revision) || digest != d.parent_head_digest {
+            return Err(SnapshotError::Malformed);
+        }
+        let parent = Head::decode(&bytes)?;
+        if parent.revision != d.parent_revision
+            || parent.sequence >= h.sequence
+            || parent.depth() + 1 != d.depth
+        {
+            return Err(SnapshotError::Malformed);
+        }
+        let old = self.reconstruct(parent, view, req)?;
+        let payload = crate::snapshot_delta::apply_delta(&old, &stored)
+            .map_err(|_| SnapshotError::Malformed)?;
+        if payload.len() != h.len || record_digest(h.revision, h.sequence, &payload) != h.digest {
+            return Err(SnapshotError::Malformed);
+        }
+        Ok(payload)
+    }
+
+    fn recover_observed(
+        &self,
+        expected: SnapshotWitness,
+    ) -> Result<(DurableRecord, u64), SnapshotError> {
         let mut req = Requests::new();
+        let view = self
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
         let (version, h) = self.head(&mut req)?.ok_or(SnapshotError::Missing)?;
         if h.witness(version) != expected {
             return Err(SnapshotError::Stale);
         }
-        let payload = self.read_chunks(h, &mut req)?;
+        let payload = self.reconstruct(h, &view, &mut req)?;
         if self.head(&mut req)? != Some((version, h)) {
             return Err(SnapshotError::Stale);
         }
-        Ok(DurableRecord {
-            key: KEY.into(),
-            revision: h.revision,
-            sequence: h.sequence,
-            payload,
-            digest: h.digest,
-        })
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        Ok((
+            DurableRecord {
+                key: KEY.into(),
+                revision: h.revision,
+                sequence: h.sequence,
+                payload,
+                digest: h.digest,
+            },
+            view.generation(),
+        ))
     }
+    /// Read only a snapshot matching independently current evidence.
+    /// A missing head is never interpreted as empty recovered state.
+    pub fn recover(&self, expected: SnapshotWitness) -> Result<DurableRecord, SnapshotError> {
+        self.recover_observed(expected).map(|(record, _)| record)
+    }
+
     /// Explicit first enrollment, on an independently authorized empty table.
     /// This is not a recovery fallback. Existing head or staged row denies.
     pub fn initialize(&self, record: &DurableRecord) -> Result<SnapshotWitness, SnapshotError> {
@@ -296,6 +431,159 @@ impl NativeSnapshot {
     ) -> Result<SnapshotWitness, SnapshotError> {
         self.publish(Some(expected), record)
     }
+    fn verify_generation(&self, expected: u64) -> Result<(), SnapshotError> {
+        let mut req = Requests::new();
+        let view = self
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if view.generation() != expected {
+            return Err(SnapshotError::Stale);
+        }
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)
+    }
+
+    /// Incremental publication from the exact fully recovered boot-local
+    /// record and its last observed canonical table generation. Any
+    /// intervening native mutation, unexpected generation, ambiguous write
+    /// or changed owner witness poisons the caller. No full-write fallback.
+    fn replace_delta(
+        &self,
+        expected: SnapshotWitness,
+        old_record: &DurableRecord,
+        old_generation: u64,
+        record: &DurableRecord,
+    ) -> Result<(SnapshotWitness, u64), SnapshotError> {
+        let old = Head::from_record(old_record)?;
+        let mut next = Head::from_record(record)?;
+        if next.revision <= old.revision
+            || next.sequence <= old.sequence
+            || old.revision != expected.revision
+            || old.sequence != expected.sequence
+            || old.digest != expected.record_digest
+        {
+            return Err(SnapshotError::Stale);
+        }
+        let mut req = Requests::new();
+        let initial = self
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if initial.generation() != old_generation {
+            return Err(SnapshotError::Stale);
+        }
+        let (version, parent) = self.head(&mut req)?.ok_or(SnapshotError::Missing)?;
+        if parent.witness(version) != expected || parent.len != old.len {
+            return Err(SnapshotError::Stale);
+        }
+        let depth = parent.depth().checked_add(1).ok_or(SnapshotError::Limit)?;
+        if depth > MAX_DEPTH {
+            return Err(SnapshotError::Limit);
+        }
+        let patch = crate::snapshot_delta::encode_delta(&old_record.payload, &record.payload)
+            .map_err(|_| SnapshotError::Limit)?;
+        let parent_bytes = parent.encode();
+        next.delta = Some(DeltaHead {
+            parent_revision: parent.revision,
+            parent_head_digest: Sha256::digest(&parent_bytes).into(),
+            patch_len: patch.len(),
+            patch_digest: Sha256::digest(&patch).into(),
+            depth,
+        });
+        next.row(next.chunks() - 1)?;
+        let metadata_row = Head::metadata_row(parent.revision)?;
+        let metadata_key = Head::metadata_key(parent.revision);
+        let old_meta = self.read(metadata_row, &mut req)?;
+        if old_meta
+            .as_ref()
+            .is_some_and(|(_, key, value)| key != &metadata_key || value != &parent_bytes)
+        {
+            return Err(SnapshotError::Malformed);
+        }
+        initial
+            .verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        let mut generation = old_generation;
+        let mut insert = |row, key: &str, value: &[u8]| -> Result<(), SnapshotError> {
+            let got = self
+                .session
+                .insert(
+                    req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                    row,
+                    &[ScalarRef::Text(key), ScalarRef::Bytes(value)],
+                )
+                .map_err(|_| SnapshotError::WriteUnknown)?;
+            if generation.checked_add(1) != Some(got) {
+                return Err(SnapshotError::WriteUnknown);
+            }
+            generation = got;
+            Ok(())
+        };
+        if old_meta.is_none() {
+            insert(metadata_row, &metadata_key, &parent_bytes)?;
+        }
+        for (index, part) in patch.chunks(CHUNK).enumerate() {
+            insert(next.row(index)?, &next.chunk_key(index), part)?;
+        }
+        let view = self
+            .session
+            .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if view.generation() != generation {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let staged = self
+            .read_stored(next, &view, &mut req)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if staged != patch
+            || crate::snapshot_delta::apply_delta(&old_record.payload, &staged)
+                .map_err(|_| SnapshotError::WriteUnknown)?
+                != record.payload
+        {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        if self
+            .head(&mut req)
+            .map_err(|_| SnapshotError::WriteUnknown)?
+            != Some((version, parent))
+        {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        view.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        let body = next.encode();
+        let got = self
+            .session
+            .update(
+                req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                1,
+                version,
+                &[ScalarRef::Text(HEAD), ScalarRef::Bytes(&body)],
+            )
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if generation.checked_add(1) != Some(got) {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let now = self
+            .session
+            .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if now.generation() != got {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let (new_version, actual) = self
+            .head(&mut req)
+            .map_err(|_| SnapshotError::WriteUnknown)?
+            .ok_or(SnapshotError::WriteUnknown)?;
+        if actual != next {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        now.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        Ok((next.witness(new_version), got))
+    }
+
     fn publish(
         &self,
         expected: Option<SnapshotWitness>,
@@ -392,6 +680,8 @@ pub struct NativeRuntimeDurable<W: zh_platform::durable::SsdbWitnessPublisher + 
     publisher: String,
     enrollment_generation: u64,
     current: SnapshotWitness,
+    cached: DurableRecord,
+    placement_generation: u64,
     poisoned: bool,
 }
 
@@ -432,7 +722,8 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> NativeRuntimeDurable<
         if independent.sequence != current.sequence || independent.digest != current.record_digest {
             return Err(D::RolledBack);
         }
-        native.recover(current).map_err(durable_error)?;
+        let (cached, placement_generation) =
+            native.recover_observed(current).map_err(durable_error)?;
         if authority.read_witness()?.as_ref() != Some(&independent) {
             return Err(D::WitnessRejected);
         }
@@ -442,6 +733,8 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> NativeRuntimeDurable<
             publisher,
             enrollment_generation,
             current,
+            cached,
+            placement_generation,
             poisoned: false,
         })
     }
@@ -493,7 +786,12 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> zh_platform::durable:
         // Once a native publication is attempted, an unknown outcome or an
         // unavailable independent witness is sticky. Never automatically issue
         // another write or treat the native head as its own authority.
-        let next = match self.native.replace(self.current, &record) {
+        let (next, placement_generation) = match self.native.replace_delta(
+            self.current,
+            &self.cached,
+            self.placement_generation,
+            &record,
+        ) {
             Ok(next) => next,
             Err(e) => {
                 self.poisoned = true;
@@ -506,10 +804,14 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> zh_platform::durable:
             self.poisoned = true;
             return Err(D::WitnessRejected);
         }
-        if self.verify_witness().is_err() {
+        if self.verify_witness().is_err()
+            || self.native.verify_generation(placement_generation).is_err()
+        {
             self.poisoned = true;
             return Err(D::WitnessRejected);
         }
+        self.cached = record.clone();
+        self.placement_generation = placement_generation;
         Ok(record)
     }
     fn get(&self, key: &str) -> Result<Option<DurableRecord>, zh_platform::durable::DurableError> {
@@ -518,7 +820,13 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> zh_platform::durable:
             return Err(D::Missing);
         }
         self.verify_witness()?;
-        let record = self.native.recover(self.current).map_err(durable_error)?;
+        let (record, generation) = self
+            .native
+            .recover_observed(self.current)
+            .map_err(durable_error)?;
+        if generation != self.placement_generation || record != self.cached {
+            return Err(D::RolledBack);
+        }
         self.verify_witness()?;
         Ok(Some(record))
     }
@@ -1370,6 +1678,115 @@ mod tests {
         assert_eq!(native.recover(witness), Ok(record));
         println!(
             "NATIVE-PAGED-RECOVERY-PASS eight chunks, unchanged signed output and wake limits"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires qualified canonical GRID CLI; disposable incremental snapshot lab"]
+    fn native_delta_cas_generation_fence_and_crash() {
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        let expected = std::env::var("ARCUM_SSDB_SHA256").unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            expected
+        );
+        let root = std::env::temp_dir().join(format!("zhs-delta-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        cli(
+            &bin,
+            &[
+                "enroll",
+                dbs,
+                "runtime",
+                "private",
+                "wake_maximum=100",
+                "records=64",
+                "request_bytes=16384",
+                "output_bytes=65536",
+            ],
+        );
+        cli(
+            &bin,
+            &[
+                "table", dbs, "runtime", "create", "snapshot", "!text", "bytes",
+            ],
+        );
+        let descriptor = db.join("apps/runtime/connection");
+        let socket = Endpoint::read(&descriptor).unwrap().socket;
+        let bind = || {
+            Session::open(&descriptor)
+                .unwrap()
+                .bind("snapshot")
+                .unwrap()
+        };
+        let ep = bind().endpoint().clone();
+        start(&mut lab, &bin, &db, &socket);
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        let mut memory = MemoryDurableStore::default();
+        let old: Vec<u8> = (0..(CHUNK * 4 + 13)).map(|i| (i % 251) as u8).collect();
+        let r1 = memory.put(KEY, 1, &old).unwrap();
+        let w1 = native.initialize(&r1).unwrap();
+        let (mut cached, mut generation) = native.recover_observed(w1).unwrap();
+        let mut payload = old.clone();
+        payload.splice(29..35, b"first inserted edit".iter().copied());
+        let r2 = memory.put(KEY, 2, &payload).unwrap();
+        let (w2, g2) = native.replace_delta(w1, &cached, generation, &r2).unwrap();
+        let (_, head) = native.head(&mut Requests::new()).unwrap().unwrap();
+        assert_eq!(head.depth(), 1);
+        assert!(head.delta.unwrap().patch_len < CHUNK);
+        cached = r2;
+        generation = g2;
+        payload.splice(15_000..15_010, b"second edit".iter().copied());
+        let r3 = memory.put(KEY, 3, &payload).unwrap();
+        let (w3, _) = native.replace_delta(w2, &cached, generation, &r3).unwrap();
+        assert_eq!(native.recover(w3), Ok(r3.clone()));
+        assert_eq!(native.recover(w2), Err(SnapshotError::Stale));
+        drop(native);
+        let mut child = lab.child.take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        start(&mut lab, &bin, &db, &socket);
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        let (cached, generation) = native.recover_observed(w3).unwrap();
+        assert_eq!(cached, r3);
+        // Changed parent bytes while the current head is unchanged must not
+        // be accepted as the base of another incremental publication.
+        let old_head = Head::from_record(&r1).unwrap();
+        let session = bind();
+        let mut req = Requests::new();
+        let Outcome::Data { version, .. } = session
+            .read(req.next().unwrap(), old_head.row(0).unwrap(), &[0, 1])
+            .unwrap()
+        else {
+            panic!("missing synthetic parent chunk")
+        };
+        session
+            .update(
+                req.next().unwrap(),
+                old_head.row(0).unwrap(),
+                version,
+                &[
+                    ScalarRef::Text(&old_head.chunk_key(0)),
+                    ScalarRef::Bytes(&vec![0x44; CHUNK]),
+                ],
+            )
+            .unwrap();
+        payload.push(5);
+        let r4 = memory.put(KEY, 4, &payload).unwrap();
+        assert_eq!(
+            native.replace_delta(w3, &cached, generation, &r4),
+            Err(SnapshotError::Stale)
+        );
+        assert_eq!(native.recover(w3), Err(SnapshotError::Malformed));
+        println!(
+            "NATIVE-DELTA-SIGKILL-PASS two incremental CAS publications recovered; intervening write refused"
         );
     }
 }
