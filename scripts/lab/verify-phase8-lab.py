@@ -229,6 +229,82 @@ def native_check(args):
     return "intake matched, independent native recovery unqualified"
 
 
+
+# Lab candidate member -> installed basename. Renaming the AMF executable is
+# intentional; rebuilding the unsuffixed runtime is not equivalent.
+INSTALL_MAP = {name: name for name in EXEC}
+INSTALL_MAP["mini-horizon-runtime-amf"] = "mini-horizon-runtime"
+# These are outside this update manifest but are needed by the serving chain.
+# A separately authorized retention record must pin each exact artifact.
+RETAINED = {"zh-t4-worker", "python3", "bash"}
+IMAGE_ROLE = {
+    "runtime": "mini-horizon-runtime",
+    "module-worker": "zh-module-worker",
+    "terminal-worker": "zh-t4-worker",
+    "terminal-host": "arcum-zh-host",
+    "panel": "python3",
+    "tls-proxy": "python3",
+    "terminal-launcher": "bash",
+}
+SCRIPT_ROLE = {"panel": "zero-horizon-panel",
+               "tls-proxy": "zero-horizon-tls-proxy",
+               "terminal-launcher": "zero-horizon-terminal-v4"}
+
+
+def artifact_pins(manifest, pin, retained):
+    """Compare trusted exact inputs, not authorization or process attestation."""
+    require(digest(manifest) == pin)
+    lines = manifest.decode("ascii").splitlines()
+    require(len(lines) == len(FILES))
+    expected = {}
+    for name, line in zip(sorted(FILES), lines):
+        checksum, sep, member = line.partition("  ")
+        require(sep and member == name and len(checksum) == 64
+                and all(c in "0123456789abcdef" for c in checksum))
+        if name in INSTALL_MAP:
+            expected[INSTALL_MAP[name]] = checksum
+    require(set(retained) == RETAINED)
+    for name, checksum in retained.items():
+        require(len(checksum) == 64 and all(c in "0123456789abcdef" for c in checksum))
+        expected[name] = checksum
+    return expected
+
+
+def artifact_compare(root, expected, observed):
+    """Read-only comparison of files and independently captured role evidence.
+
+    The root is a private rehearsal/attestation snapshot, not live installation.
+    Observed image/script digests must come from a trusted launch observer;
+    this comparison does not establish that provenance or capture processes.
+    """
+    fd = private_dir(root)
+    try:
+        for name, checksum in expected.items():
+            require(file_hash(fd, name, 64 << 20) == checksum)
+        require(set(observed) == set(IMAGE_ROLE))
+        for role, artifact in IMAGE_ROLE.items():
+            want = {"image": expected[artifact]}
+            if role in SCRIPT_ROLE:
+                want["script"] = expected[SCRIPT_ROLE[role]]
+            require(observed[role] == want)
+    finally:
+        os.close(fd)
+
+
+def artifact_coverage():
+    """Report the package coverage gap without trusting installed filenames."""
+    fd = directory(CANDIDATE)
+    try:
+        manifest = read(fd, "SHA256SUMS", 4096)
+        require(digest(manifest) == REQUESTED)
+        # No independently signed retained-artifact record has been supplied.
+        return ("AMF member maps to mini-horizon-runtime; "
+                "BLOCKED: retained zh-t4-worker and interpreter pins, "
+                "trusted effective-path/process evidence required")
+    finally:
+        os.close(fd)
+
+
 def preflight(argv):
     import argparse
     p = argparse.ArgumentParser(description="ERA lab diagnostics only. No activation.")
@@ -240,6 +316,7 @@ def preflight(argv):
     args = p.parse_args(argv)
     checks = [
         ("candidate", lambda: candidate_check(CANDIDATE)),
+        ("artifact coverage", artifact_coverage),
         ("configuration", lambda: config_check(args)),
         ("native SSDB", lambda: native_check(args)),
         ("online rollback files", lambda: f"{rollback_inventory(BACKUP, BACKUP_PIN)} hashes matched"),
