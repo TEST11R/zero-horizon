@@ -15,6 +15,7 @@ import sys
 import tempfile
 
 KEY = "6f05561c2961f104ad7b3bd728aa5b5f080da2e580f907b816bb41f86311a289"
+RAW_KEY = "0f9442f3f967dd995eaf787556c345c46a605da3ed67ec325f4eefa08e126700"
 MANIFEST = "2537439a1231a4829841f2f3427ee68925f32969b950a8d5fc243db63d3e8a67"
 SIGNATURE = "7189984a14d9c1a22ef552bf00153704610d90fe0e2ecfab705f51b288e8e52c"
 SIG = "SHA256SUMS.lab-ed25519.sig"
@@ -61,7 +62,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verify(src, dst, public):
+def valid_pin(pin):
+    return isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)
+
+
+def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE):
+    require(valid_pin(manifest_pin) and valid_pin(signature_pin))
     names = set(os.listdir(src))
     required = FILES | {SIG, "SHA256SUMS"}
     # Unsigned annotations are never copied or interpreted.
@@ -74,14 +80,14 @@ def verify(src, dst, public):
     require(digest(key) == KEY)
     sig = read(src, SIG, 64)
     manifest = read(src, "SHA256SUMS", 4096)
-    require(len(sig) == 64 and digest(sig) == SIGNATURE and digest(manifest) == MANIFEST)
+    require(len(sig) == 64 and digest(sig) == signature_pin and digest(manifest) == manifest_pin)
     for name, data in (("owner.pub", key), (SIG, sig), ("SHA256SUMS", manifest)):
         (dst / name).write_bytes(data)
     der = subprocess.check_output(
         ["/usr/bin/openssl", "pkey", "-pubin", "-in", "owner.pub", "-outform", "DER"],
         cwd=dst, env={}, timeout=5, stderr=subprocess.DEVNULL)
     require(len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100"))
-    require(digest(der[12:]) == "0f9442f3f967dd995eaf787556c345c46a605da3ed67ec325f4eefa08e126700")
+    require(digest(der[12:]) == RAW_KEY)
     subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin",
                     "-inkey", "owner.pub", "-rawin", "-in", "SHA256SUMS", "-sigfile", SIG],
                    cwd=dst, env={}, check=True, timeout=5, stdout=subprocess.DEVNULL,
@@ -99,7 +105,10 @@ def verify(src, dst, public):
                    cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
 
 
-def stage(source, parent, public=PUBLIC):
+def stage(source, parent, public=PUBLIC, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE):
+    # Both digests are supplied by independent current owner custody, not
+    # derived from the candidate directory. The lab public-key pin is fixed.
+    require(valid_pin(manifest_pin) and valid_pin(signature_pin))
     out = directory(parent)
     try:
         info = os.fstat(out)
@@ -113,7 +122,7 @@ def stage(source, parent, public=PUBLIC):
         try:
             dst = Path(tempfile.mkdtemp(prefix=".pending-", dir=f"/proc/self/fd/{out}"))
             try:
-                verify(src, dst, public)
+                verify(src, dst, public, manifest_pin=manifest_pin, signature_pin=signature_pin)
                 final = "verified-era-lab-" + dst.name.split("-")[-1]
                 os.rename(dst.name, final, src_dir_fd=out, dst_dir_fd=out)
                 return Path(parent) / final
@@ -388,9 +397,13 @@ def preflight(argv):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--preflight"]:
         preflight(sys.argv[2:])
-    if len(sys.argv) != 4 or sys.argv[1] != "--era-lab-only":
-        sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT")
     try:
-        print(stage(*sys.argv[2:]))
+        if len(sys.argv) == 4 and sys.argv[1] == "--era-lab-only":
+            print(stage(*sys.argv[2:]))
+        elif len(sys.argv) == 6 and sys.argv[1] == "--era-lab-pinned":
+            print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4], signature_pin=sys.argv[5]))
+        else:
+            sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT or "
+                     "--era-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
     except (OSError, ValueError, subprocess.SubprocessError):
         sys.exit("lab verification refused")
