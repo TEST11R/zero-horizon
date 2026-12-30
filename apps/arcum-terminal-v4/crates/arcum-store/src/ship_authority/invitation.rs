@@ -489,3 +489,76 @@ impl super::runtime_registry::ShipRuntimeRegistry {
         self.rows().recheck(&snap)
     }
 }
+
+/// Human Master view. Only public membership and invitation metadata leave
+/// the native snapshot. Never serialize the stored invitation record.
+#[derive(Serialize)]
+pub struct PilotDirectory {
+    pub ship: Uuid,
+    pub policy_revision: u64,
+    pub fence: u64,
+    pub pilots: Vec<ShipMembership>,
+    pub pending: Vec<InvitationMetadata>,
+}
+
+impl super::runtime_registry::ShipRuntimeRegistry {
+    pub fn pilot_directory(
+        &self,
+        master: &ShipContext,
+        now: u64,
+    ) -> Result<PilotDirectory, StoreError> {
+        let scope = self.reader().scope;
+        let snap = self.reader().snapshot(scope)?;
+        snap.domain.require_master(master).map_err(|_| StoreError::Denied)?;
+        if master.pilot_kind() != PilotKind::Human {
+            return Err(StoreError::Denied);
+        }
+        let owner = format!("@human-invite/{}", scope.tenant);
+        let rows = self.rows().list::<HumanInvitation>(&snap, &owner, INVITE_KIND)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = Vec::new();
+        for (key, row, revision, state) in rows {
+            let m = row.value.metadata();
+            if !row.value.valid_record()
+                || !seen.insert(m.id)
+                || key != format!("@human-invite/{}", m.id)
+                || m.ship != scope.tenant
+                || m.policy_revision > scope.policy_revision
+                || revision != m.revision
+                || state != state_text(m.state)
+            {
+                return Err(StoreError::Decode);
+            }
+            if m.state == InvitationState::Pending
+                && m.policy_revision == scope.policy_revision
+                && m.issuer == master.user_id()
+                && m.issued <= now
+                && now < m.expires
+            {
+                if pending.len() == 128 {
+                    return Err(StoreError::Limit);
+                }
+                pending.push(m);
+            }
+        }
+        let mut pilots = Vec::new();
+        for row in &snap.members {
+            if row.member.active {
+                if pilots.len() == 256 {
+                    return Err(StoreError::Limit);
+                }
+                pilots.push(row.member.clone());
+            }
+        }
+        pilots.sort_by_key(|m| m.id);
+        pending.sort_by_key(|m| m.id);
+        self.rows().recheck(&snap)?;
+        Ok(PilotDirectory {
+            ship: scope.tenant,
+            policy_revision: scope.policy_revision,
+            fence: snap.fence_version,
+            pilots,
+            pending,
+        })
+    }
+}

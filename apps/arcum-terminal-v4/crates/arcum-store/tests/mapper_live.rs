@@ -2146,9 +2146,23 @@ fn native_human_invitation_cas_and_restart() {
     assert!(store.issue(&crew_ctx, revoked, &secret).is_err());
     assert!(store.issue(&foreign_ctx, revoked, &secret).is_err());
     store.issue(&ctx, revoked, &secret).unwrap();
+    let runtime = arcum_store::ship_authority::runtime_registry::ShipRuntimeRegistry::open(
+        &registry, ra.scope, &a,
+    ).unwrap();
+    assert!(runtime.pilot_directory(&crew_ctx, 11).is_err());
+    assert!(runtime.pilot_directory(&foreign_ctx, 11).is_err());
+    let view = runtime.pilot_directory(&ctx, 11).unwrap();
+    assert_eq!(view.pilots.len(), 2);
+    assert_eq!(view.pending.len(), 1);
+    assert_eq!(view.pending[0].id, revoked.id);
+    let json = serde_json::to_string(&view).unwrap();
+    assert!(!json.contains("digest") && !json.contains("secret"));
+    assert!(runtime.pilot_directory(&ctx, 20).unwrap().pending.is_empty());
     let revoke_request = Uuid::new_v4();
     assert!(store.revoke(&crew_ctx, revoked.id, revoke_request, 12).is_err());
     store.revoke(&ctx, revoked.id, revoke_request, 12).unwrap();
+    assert!(store.revoke(&ctx, revoked.id, revoke_request, 12).is_err());
+    assert!(runtime.pilot_directory(&ctx, 13).unwrap().pending.is_empty());
     assert!(store.redeem_authenticated(revoked.id, Uuid::new_v4(), revoked.recipient, &secret, 15).is_err());
     let admission = request();
     store.issue(&ctx, admission, &secret).unwrap();
@@ -2203,6 +2217,9 @@ fn native_human_invitation_cas_and_restart() {
     let current = arcum_store::ship_authority::runtime_registry::ShipRuntimeRegistry::open(
         &registry, receipt.new_scope, &a,
     ).unwrap();
+    let directory = current.pilot_directory(&ctx, 16).unwrap();
+    assert!(directory.pending.is_empty());
+    assert!(directory.pilots.iter().any(|m| m.id == admission.membership));
     let login = |user, invitation, request, policy| {
         current.confirm_recipient_login(user, invitation, request, policy)
     };

@@ -351,6 +351,51 @@ fn handover_session(
         })
 }
 
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryQuery {
+    ship: Uuid,
+    policy_revision: u64,
+}
+
+async fn pilot_directory(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<DirectoryQuery>,
+) -> Result<Response, StatusCode> {
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let check = || -> Result<u64, StatusCode> {
+            let file = read_private(&auth.path, 262144)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            handover_session(&file, auth.ship, &account, at)
+                .then_some(at).ok_or(StatusCode::UNAUTHORIZED)
+        };
+        let at = check()?;
+        let master = auth.registry.select_member(account.user())
+            .map_err(|e| membership_login_status(&e))?;
+        if master.ship_id() != q.ship || master.policy_revision() != q.policy_revision {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let mut view = auth.registry.pilot_directory(&master, at)
+            .map_err(|e| membership_login_status(&e))?;
+        let end = check()?;
+        if end < at {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        view.pending.retain(|m| end < m.expires);
+        Ok(axum::Json(view).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
 async fn confirmed_handover(
     State(auth): State<Arc<Auth>>,
     axum::Extension(account): axum::Extension<VerifiedAccount>,
@@ -899,6 +944,12 @@ async fn serve_native_inner(
         .with_install_tokens(enrollment.clone(), install_origin);
     let app: Router = bridge
         .router()
+        .route(
+            "/v4/ship/pilots/directory",
+            post(pilot_directory)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(256)),
+        )
         .route(
             "/v4/ship/invitations/handover",
             post(confirmed_handover)
