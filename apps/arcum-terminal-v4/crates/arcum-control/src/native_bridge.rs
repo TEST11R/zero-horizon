@@ -46,6 +46,9 @@ pub struct VerifiedAccount {
     ships: Arc<[Uuid]>,
 }
 impl VerifiedAccount {
+    pub(crate) fn session_pin(&self) -> Option<&[u8; 32]> {
+        self.session_pin.as_ref()
+    }
     pub(crate) fn with_session_pin(mut self, pin: [u8; 32]) -> Self {
         self.session_pin = Some(pin);
         self

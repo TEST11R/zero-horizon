@@ -407,3 +407,39 @@ impl ShipInvitationStore {
         Ok(member)
     }
 }
+
+impl super::runtime_registry::ShipRuntimeRegistry {
+    /// Reconstruct a committed handover only from this registry's current
+    /// native rows. Never accept a caller-supplied receipt or issue a session.
+    pub fn confirmed_human_admission(
+        &self,
+        master: &ShipContext,
+        invitation: Uuid,
+        request: Uuid,
+    ) -> Result<ShipContext, StoreError> {
+        let store = ShipInvitationStore(self.rows().clone());
+        let scope = self.reader().scope;
+        let snap = self.reader().snapshot(scope)?;
+        snap.domain.require_master(master).map_err(|_| StoreError::Denied)?;
+        if master.pilot_kind() != PilotKind::Human || invitation.is_nil() || request.is_nil() {
+            return Err(StoreError::Denied);
+        }
+        let intent = store.read_intent(&snap, request)?.ok_or(StoreError::Denied)?;
+        if intent.action != InvitationAction::Redeemed
+            || intent.invitation != invitation
+            || intent.ship != master.ship_id()
+            || intent.actor != intent.recipient
+            || intent.committed_policy_revision != scope.policy_revision
+        {
+            return Err(StoreError::Denied);
+        }
+        let metadata = store.read_invite(&snap, invitation)?
+            .ok_or(StoreError::Denied)?.value.metadata();
+        store.0.recheck(&snap)?;
+        store.confirm_handover(master, &InvitationReceipt {
+            new_scope: scope,
+            invitation: metadata,
+            intent,
+        })
+    }
+}

@@ -2200,6 +2200,17 @@ fn native_human_invitation_cas_and_restart() {
     assert_eq!(store.inspect(&ctx, admission.id).unwrap().unwrap().state, InvitationState::Consumed);
     assert_eq!(store.reconcile(&ctx, receipt.intent.request).unwrap(), Some(receipt.intent));
     assert_eq!(store.confirm_handover(&ctx, &receipt).unwrap(), pilot);
+    let current = arcum_store::ship_authority::runtime_registry::ShipRuntimeRegistry::open(
+        &registry, receipt.new_scope, &a,
+    ).unwrap();
+    let read = |actor, invitation, request| {
+        current.confirmed_human_admission(actor, invitation, request)
+    };
+    assert_eq!(read(&ctx, admission.id, receipt.intent.request).unwrap(), pilot);
+    assert!(read(&pilot, admission.id, receipt.intent.request).is_err());
+    assert!(read(&ctx, revoked.id, receipt.intent.request).is_err());
+    assert!(read(&ctx, admission.id, admission.id).is_err());
+    assert!(read(&ctx, admission.id, Uuid::nil()).is_err());
     assert!(store.confirm_handover(&pilot, &receipt).is_err());
     let mut forged = receipt;
     forged.invitation.membership = Uuid::new_v4();

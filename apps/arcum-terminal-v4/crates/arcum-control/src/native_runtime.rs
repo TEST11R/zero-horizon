@@ -319,6 +319,83 @@ fn origin_matches(headers: &HeaderMap, auth: &Auth) -> bool {
         .is_some_and(|got| origin_allowed(got, &auth.origin))
         && values.next().is_none()
 }
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// This is a readback of committed human admission, never an identity issuer.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoverQuery {
+    ship: Uuid,
+    policy_revision: u64,
+    invitation: Uuid,
+    request: Uuid,
+}
+
+fn handover_session(
+    file: &SessionFile,
+    ship: Uuid,
+    account: &VerifiedAccount,
+    at: u64,
+) -> bool {
+    let Some(pin) = account.session_pin() else {
+        return false;
+    };
+    let Ok(Some(current)) = verify_session_pin(file, ship, pin, at) else {
+        return false;
+    };
+    current.user() == account.user()
+        && current.expires() == account.expires()
+        && current.ships() == account.ships()
+        && account.active_ship_id() == Some(ship)
+        && file.sessions.iter().any(|entry| {
+            same_hash(&entry.hash, pin) && entry.active_ship_id.unwrap_or(entry.ship) == ship
+        })
+}
+
+async fn confirmed_handover(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<HandoverQuery>,
+) -> Result<Response, StatusCode> {
+    use arcum_domain::ship::{PilotKind, ShipRole};
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let revalidate = || -> Result<(), StatusCode> {
+            let file = read_private(&auth.path, 262144)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            handover_session(&file, auth.ship, &account, at)
+                .then_some(()).ok_or(StatusCode::UNAUTHORIZED)
+        };
+        revalidate()?;
+        let select = || auth.registry.select_member(account.user())
+            .map_err(|e| membership_login_status(&e));
+        let master = select()?;
+        if master.ship_id() != auth.ship || master.role() != ShipRole::Master
+            || master.pilot_kind() != PilotKind::Human
+            || master.policy_revision() != q.policy_revision
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let crew = auth.registry.confirmed_human_admission(&master, q.invitation, q.request)
+            .map_err(|e| membership_login_status(&e))?;
+        if select()? != master {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        revalidate()?;
+        Ok(axum::Json(serde_json::json!({
+            "ship": crew.ship_id(), "pilot": crew.user_id(), "membership": crew.membership_id(),
+            "policy_revision": crew.policy_revision(), "role": "Crew", "pilot_kind": "Human",
+            "session_issued": false
+        })).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
 fn public_response(body: impl IntoResponse) -> Response {
     (
         [
@@ -784,6 +861,12 @@ async fn serve_native_inner(
         .with_install_tokens(enrollment.clone(), install_origin);
     let app: Router = bridge
         .router()
+        .route(
+            "/v4/ship/invitations/handover",
+            post(confirmed_handover)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(1024)),
+        )
         .layer(middleware::from_fn_with_state(auth.clone(), authenticate));
     let public = Router::new()
         .route("/", get(login_page))
@@ -955,6 +1038,21 @@ mod login_reliability_tests {
             .unwrap()
             .expect("multi-ship session must also authenticate on ship B");
         assert_eq!(acct_a_on_b.active_ship_id(), Some(ship_b));
+        assert!(handover_session(&file, ship_a, &acct_a, 1000));
+        assert!(!handover_session(&file, ship_b, &acct_a_on_b, 1000));
+        assert!(!handover_session(&file, ship_a, &acct_a, acct_a.expires()));
+        let unpinned = VerifiedAccount::from_authenticated_account(user_a, acct_a.expires())
+            .unwrap().with_ships(ship_a, vec![ship_a, ship_b]);
+        assert!(!handover_session(&file, ship_a, &unpinned, 1000));
+
+        let mut revoked: SessionFile = serde_json::from_value(serde_json::json!({
+            "sessions": [{"user":user_a, "ship":ship_a, "ship_ids":[ship_b],
+                "hash":token_hash(&tok_a).to_vec(), "expires":acct_a.expires(), "active":false}]
+        })).unwrap();
+        assert!(!handover_session(&revoked, ship_a, &acct_a, 1000));
+        revoked.sessions[0].active = true;
+        revoked.sessions[0].user = user_b;
+        assert!(!handover_session(&revoked, ship_a, &acct_a, 1000));
 
         // Session for ship B only must return None (401) on ship A, not Err (503).
         assert!(
