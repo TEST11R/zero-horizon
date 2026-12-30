@@ -2,6 +2,8 @@
 //! read bindings. All writes are same-table CAS against Ship authority.
 //! The platform qualification catalog remains independently trusted; no
 //! customer-selected issuer or tool can extend its ceiling.
+pub mod ai_enrollment;
+
 use super::access::{NativeRows, Row, ShipAccessStore, Stored, typed_row};
 use super::leases::{ExecutionInput, Job, McpCall, ShipLeaseStore};
 use super::*;
