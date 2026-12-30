@@ -714,6 +714,38 @@ fn session_resolver(auth: Arc<Auth>) -> AmfSessionResolver {
     })
 }
 
+/// Shared exact native operator-session and read-only Bridge composition.
+/// The production listener and isolated no-listener qualification use this router.
+fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
+    let app: Router = bridge
+        .router()
+        .route(
+            "/v4/ship/pilots/directory",
+            post(pilot_directory)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(256)),
+        )
+        .route(
+            "/v4/ship/invitations/handover",
+            post(confirmed_handover)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .layer(middleware::from_fn_with_state(auth.clone(), authenticate));
+    let public = Router::new()
+        .route("/", get(login_page))
+        .route("/health", get(liveness))
+        .route(
+            "/v4/session",
+            get(login_page)
+                .post(login)
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route("/v4/signout", post(signout))
+        .with_state(auth);
+    app.merge(public)
+}
+
 async fn serve_native_inner(
     path: &Path,
     file_runtime: Option<Arc<dyn crate::native_files::FileRuntime>>,
@@ -942,34 +974,7 @@ async fn serve_native_inner(
     let bridge = bridge
         .with_observations(observations.clone())
         .with_install_tokens(enrollment.clone(), install_origin);
-    let app: Router = bridge
-        .router()
-        .route(
-            "/v4/ship/pilots/directory",
-            post(pilot_directory)
-                .with_state(auth.clone())
-                .layer(DefaultBodyLimit::max(256)),
-        )
-        .route(
-            "/v4/ship/invitations/handover",
-            post(confirmed_handover)
-                .with_state(auth.clone())
-                .layer(DefaultBodyLimit::max(1024)),
-        )
-        .layer(middleware::from_fn_with_state(auth.clone(), authenticate));
-    let public = Router::new()
-        .route("/", get(login_page))
-        .route("/health", get(liveness))
-        .route(
-            "/v4/session",
-            get(login_page)
-                .post(login)
-                .layer(DefaultBodyLimit::max(512)),
-        )
-        .route("/v4/signout", post(signout))
-        .with_state(auth);
-    let app = app
-        .merge(public)
+    let app = operator_bridge_router(bridge, auth)
         .merge(crate::native_enrollment::router(enrollment))
         .merge(crate::native_phase8_installer::router(installer));
     let app = match observations {
@@ -1172,3 +1177,7 @@ mod login_reliability_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "live", feature = "native-grid"))]
+#[path = "native_pilot_directory_qualification.rs"]
+mod native_pilot_directory_qualification;
