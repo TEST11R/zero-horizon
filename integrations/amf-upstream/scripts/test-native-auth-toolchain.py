@@ -29,7 +29,7 @@ class NativeAuthToolchainTests(unittest.TestCase):
     def locate(self, name):
         return str(self.directory / name)
 
-    def run(self, args):
+    def probe(self, args):
         self.calls.append(args)
         name = Path(args[0]).name
         if args[1:] == ["--version"]:
@@ -41,12 +41,12 @@ class NativeAuthToolchainTests(unittest.TestCase):
         self.fail("unexpected toolchain command")
 
     def test_explicit_exact_stable_not_install(self):
-        self.assertEqual(tool.select({tool.DIRECTORY: str(self.directory)}, self.locate, self.run),
+        self.assertEqual(tool.select({tool.DIRECTORY: str(self.directory)}, self.locate, self.probe),
                          str(self.directory))
         self.assertEqual([args[1:] for args in self.calls], [["--version"], ["--version"]])
 
     def test_existing_rustup_toolchain_selected_without_install(self):
-        self.assertEqual(tool.select({}, self.locate, self.run), str(self.directory))
+        self.assertEqual(tool.select({}, self.locate, self.probe), str(self.directory))
         self.assertEqual(self.calls[0][1:], ["toolchain", "list"])
         self.assertEqual(self.calls[1][1:], ["which", "--toolchain", "1.95.0", "cargo"])
         self.assertEqual(self.calls[2][1:], ["which", "--toolchain", "1.95.0", "rustc"])
@@ -83,15 +83,15 @@ class NativeAuthToolchainTests(unittest.TestCase):
         override.write_text("synthetic fixture", encoding="utf-8")
         override.chmod(0o700)
         with self.assertRaisesRegex(tool.ToolchainError, "RUSTC override conflicts"):
-            tool.select({tool.DIRECTORY: str(self.directory), "RUSTC": str(override)}, self.locate, self.run)
+            tool.select({tool.DIRECTORY: str(self.directory), "RUSTC": str(override)}, self.locate, self.probe)
         self.assertEqual(self.calls, [])
 
     def test_relative_or_incomplete_explicit_path_refused(self):
         with self.assertRaisesRegex(tool.ToolchainError, "absolute bin directory"):
-            tool.select({tool.DIRECTORY: "relative"}, self.locate, self.run)
+            tool.select({tool.DIRECTORY: "relative"}, self.locate, self.probe)
         (self.directory / "rustc").unlink()
         with self.assertRaisesRegex(tool.ToolchainError, "absolute cargo and rustc"):
-            tool.select({tool.DIRECTORY: str(self.directory)}, self.locate, self.run)
+            tool.select({tool.DIRECTORY: str(self.directory)}, self.locate, self.probe)
         self.assertEqual(self.calls, [])
 
 
