@@ -141,7 +141,46 @@ def valid_git_pin(pin):
     return isinstance(pin, str) and len(pin) == 40 and all(c in "0123456789abcdef" for c in pin)
 
 
-def verify_native_receipt(receipt, observed, profile="native-grid"):
+def verify_build_provenance(receipt, artifacts, *, legacy=False, required=False):
+    # Historical, independently pinned receipts predate this format. New
+    # package preparation requires it, while read-only historical inspection
+    # keeps the original exact digest/signature/proof behavior.
+    if not required and "build_provenance" not in receipt:
+        return
+    evidence = receipt.get("build_provenance")
+    require(isinstance(evidence, dict) and set(evidence) == {
+        "format", "toolchain", "amf_canonical_runtime_features"
+    })
+    require(evidence["format"] == "cargo-resolved-artifact-v1"
+            and evidence["amf_canonical_runtime_features"] == ["external-auth"])
+    toolchain = evidence["toolchain"]
+    require(isinstance(toolchain, dict) and set(toolchain) == {"cargo", "rustc"})
+    for record in toolchain.values():
+        require(isinstance(record, dict) and set(record) == {
+            "release", "commit_hash", "host", "executable_sha256"
+        })
+        require(record["release"] == "1.89.0"
+                and valid_git_pin(record["commit_hash"])
+                and valid_pin(record["executable_sha256"])
+                and isinstance(record["host"], str)
+                and 0 < len(record["host"]) <= 128
+                and all(c.isascii() and (c.isalnum() or c in "_-.") for c in record["host"]))
+    require(toolchain["cargo"]["host"] == toolchain["rustc"]["host"])
+    expected = {
+        "mini-horizon-runtime-amf": ["external-auth", "native-durable", "platform-gateway"],
+        "zh-segmented-import": ["external-auth", "native-durable", "platform-gateway"],
+        "arcum-zh-host": ["native-grid"], "zh-t4-worker": ["native-grid"],
+        "mini-horizon-local-pair": [], "zh-module-worker": [],
+        "mini-horizon-host": [], "mini-horizon-app-install": [], "mini-horizon-mcp": [],
+    }
+    if legacy:
+        expected.update(validate_staged_configuration=[], probe_ordinary_recovery=[])
+    for name, features in expected.items():
+        require(artifacts[name].get("resolved_features") == features
+                and type(artifacts[name].get("artifact_fresh")) is bool)
+
+
+def verify_native_receipt(receipt, observed, profile="native-grid", *, require_provenance=False):
     """Verify build-only custody; neither this nor a lab signature grants activation."""
     require(profile in ("native-grid", "native-witnessed-grid", "native-witnessed-startup-grid", "native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
     critical = profile == "native-witnessed-critical-fence-grid"
@@ -164,6 +203,7 @@ def verify_native_receipt(receipt, observed, profile="native-grid"):
     require(isinstance(artifacts, dict) and set(artifacts) == (LEGACY_ARTIFACTS if legacy else NATIVE_ARTIFACTS))
     for name, record in artifacts.items():
         require(isinstance(record, dict) and record.get("sha256") == observed[name])
+    verify_build_provenance(receipt, artifacts, legacy=legacy, required=require_provenance)
     launchers = receipt.get("launcher_sha256")
     require(isinstance(launchers, dict) and set(launchers) == (CRITICAL_LAUNCHERS if critical else LEGACY_LAUNCHERS if legacy else NATIVE_LAUNCHERS))
     require(all(launchers[name] == observed[name] for name in (CRITICAL_LAUNCHERS if critical else LEGACY_LAUNCHERS if legacy else NATIVE_LAUNCHERS)))

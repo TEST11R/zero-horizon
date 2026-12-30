@@ -60,6 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("validate_staged_configuration","probe_ordinary_recovery"):
         receipt["artifacts"][name].update(manifest="integrations/terminal-native/Cargo.toml",
             grid_client_revision=v["NATIVE_HISTORY_CLIENT"],manifest_sha256=v["LEGACY_VALIDATOR_MANIFEST"],lock_sha256=v["LEGACY_VALIDATOR_LOCK"])
+    runpy.run_path(str(Path(__file__).resolve().with_name("_test-build-provenance-fixture.py")))["add"](receipt)
     rp=stage/"build-receipt.json";rp.write_text(json.dumps(receipt))
     log=root/"build.log";log.write_text("synthetic signature, actual qualified engine bytes\n")
     status=root/"stage.status";status.write_text("STAGE_EXIT=0\n")

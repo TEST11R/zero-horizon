@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -103,6 +104,116 @@ def verify_grid_client(manifest, lockfile, revision, *, workspace=False):
 
 
 
+# The CPU-only shipped profile is qualified with Rust1.89. The optional
+# native-auth qualification lane needs 1.95 but is never part of this build.
+STAGE_RUST_RELEASE = "1.89.0"
+AMF_ARTIFACT_FEATURES = ["external-auth", "native-durable", "platform-gateway"]
+AMF_RUNTIME_FEATURES = ["external-auth"]
+
+
+def checked_executable(path):
+    assert isinstance(path, str) and path
+    result = Path(path).resolve(strict=True)
+    assert result.is_file() and os.access(result, os.X_OK)
+    return result
+
+
+def version_record(binary, name, value):
+    fields = dict(line.split(": ", 1) for line in value.splitlines() if ": " in line)
+    release = fields.get("release")
+    commit = fields.get("commit-hash")
+    host = fields.get("host")
+    assert value.splitlines()[0].startswith(name + " " + STAGE_RUST_RELEASE + " ")
+    assert release == STAGE_RUST_RELEASE
+    assert isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+    assert isinstance(host, str) and re.fullmatch(r"[a-zA-Z0-9_.-]+", host)
+    return {"release": release, "commit_hash": commit, "host": host,
+            "executable_sha256": sha(binary)}
+
+
+def checked_stage_toolchain(source):
+    """Resolve installed exact stable toolchain without invoking rustup install."""
+    env = dict(os.environ)
+    rustup = shutil.which("rustup")
+
+    def probe(command):
+        return subprocess.check_output(command, cwd=source, env=env, text=True, timeout=10).strip()
+
+    installed = []
+    if rustup:
+        installed = [line.split()[0] for line in probe([rustup, "toolchain", "list"]).splitlines() if line.strip()]
+    if rustup and any(v == STAGE_RUST_RELEASE or v.startswith(STAGE_RUST_RELEASE+"-") for v in installed):
+        cargo = checked_executable(probe([rustup, "which", "--toolchain", STAGE_RUST_RELEASE, "cargo"]))
+        rustc = checked_executable(probe([rustup, "which", "--toolchain", STAGE_RUST_RELEASE, "rustc"]))
+    else:
+        cargo = checked_executable(shutil.which("cargo"))
+        rustc = checked_executable(shutil.which("rustc"))
+    assert cargo.parent == rustc.parent and cargo.name == "cargo" and rustc.name == "rustc", \
+        "CPU-native package needs an installed exact Rust/Cargo 1.89.0 bin directory"
+    if rustup:
+        assert not os.path.samefile(cargo, rustup) and not os.path.samefile(rustc, rustup), \
+            "refuse an unselected rustup proxy"
+    if env.get("RUSTC"):
+        override = checked_executable(shutil.which(env["RUSTC"]) or env["RUSTC"])
+        assert os.path.samefile(override, rustc), "RUSTC override conflicts with selected compiler"
+    assert not env.get("RUSTC_WRAPPER") and not env.get("RUSTC_WORKSPACE_WRAPPER"), \
+        "CPU-native receipt requires direct verified compiler, not an unverified wrapper"
+    env["PATH"] = str(cargo.parent) + os.pathsep + env.get("PATH", "")
+    env["RUSTC"] = str(rustc)
+    # Empty Cargo wrapper overrides disable configured wrapping for this build.
+    env["RUSTC_WRAPPER"] = ""
+    env["RUSTC_WORKSPACE_WRAPPER"] = ""
+    cargo_record = version_record(cargo, "cargo", probe([str(cargo), "-Vv"]))
+    rustc_record = version_record(rustc, "rustc", probe([str(rustc), "-vV"]))
+    assert cargo_record["host"] == rustc_record["host"]
+    return cargo, rustc, env, {"cargo": cargo_record, "rustc": rustc_record}
+
+
+def cargo_events(stdout):
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("reason") == "compiler-artifact":
+            yield event
+
+
+def reported_features(event):
+    values = event.get("features")
+    assert isinstance(values, list) and all(type(v) is str and v for v in values)
+    assert len(set(values)) == len(values)
+    assert type(event.get("fresh")) is bool
+    return sorted(values)
+
+
+def verify_artifact_features(event, expected):
+    actual = reported_features(event)
+    assert actual == sorted(expected), "resolved artifact features do not match selected profile"
+    return actual
+
+
+def verify_amf_dependency_features(events):
+    # Cargo compiler-artifact reports actual selected package features,
+    # including cache hits. Optional native Auth/R2D2 packages must not
+    # appear in this CPU/external-auth compile graph.
+    runtime = []
+    forbidden = {
+        "arcum_core", "arcum_store", "r2d2_bridge", "r2d2_core",
+        "r2d2_fabric", "zero_horizon_r2d2_metric",
+    }
+    for event in events:
+        names = reported_features(event)
+        target = event.get("target", {})
+        assert target.get("name") not in forbidden
+        assert not set(names).intersection({"native-auth", "native-auth-rack", "r2d2-provider"})
+        if target.get("name") == "mini_horizon_canonical_runtime" and "lib" in target.get("kind", []):
+            assert "mini-horizon-canonical-runtime" in event["package_id"]
+            runtime.append(verify_artifact_features(event, AMF_RUNTIME_FEATURES))
+    assert len(runtime) == 1, "exact canonical runtime artifact metadata missing"
+    return runtime[0]
+
+
 def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin, *, mode="platform-owned-native-grid", legacy_stage=None, legacy_stage_pin=None):
     """CPU-only canonical GRID staging. No local store, signing or activation."""
     assert isinstance(ssdb_pin, str) and len(ssdb_pin) == 64
@@ -168,6 +279,8 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     assert engine_proof.get("binary_sha256")==ssdb_pin
     assert engine_proof.get("strict_clippy") is True and engine_proof.get("release_verified") is True
     assert isinstance(engine_proof.get("tests_passed"),int) and engine_proof["tests_passed"]>=148
+    cargo, rustc, build_env, toolchain = checked_stage_toolchain(source)
+    amf_runtime_features = None
     variants = [
         ("integrations/amf-upstream/Cargo.toml", "zero-horizon-amf-upstream",
          ["external-auth", "native-durable"], ("mini-horizon-runtime-amf", "zh-segmented-import"), True),
@@ -182,7 +295,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         assert manifest.is_file() and lockfile.is_file()
         if package == "zero-horizon-amf-upstream":
             verify_grid_client(manifest, lockfile, GRID_REVISION)
-        cmd = ["cargo", "build", "--locked", "--offline", "--release",
+        cmd = [str(cargo), "build", "--locked", "--offline", "--release",
                "--manifest-path", str(manifest), "--target-dir", str(target),
                "--package", package, "--message-format=json"]
         if no_default:
@@ -191,17 +304,17 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
             cmd += ["--features", ",".join(features)]
         for name in names:
             cmd += ["--bin", name]
-        result = subprocess.run(cmd, cwd=source, capture_output=True, text=True, timeout=240)
+        result = subprocess.run(cmd, cwd=source, env=build_env, capture_output=True, text=True, timeout=240)
         if result.returncode:
             raise RuntimeError("selected native platform build failed: " + result.stderr[-2000:])
         found = {}
-        for line in result.stdout.splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        events = list(cargo_events(result.stdout))
+        if package == "zero-horizon-amf-upstream":
+            amf_runtime_features = verify_amf_dependency_features(events)
+        expected_features = AMF_ARTIFACT_FEATURES if package == "zero-horizon-amf-upstream" else []
+        for event in events:
             name = event.get("target", {}).get("name")
-            if event.get("reason") != "compiler-artifact" or not event.get("executable") or name not in names:
+            if not event.get("executable") or name not in names:
                 continue
             assert name not in found and package in event["package_id"]
             artifact = Path(event["executable"]).resolve(strict=True)
@@ -209,7 +322,8 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
             found[name] = artifact, {
                 "package_id": event["package_id"], "manifest": relative,
                 "manifest_sha256": sha(manifest), "lock_sha256": sha(lockfile),
-                "features": features, "sha256": sha(artifact),
+                "features": features, "resolved_features": verify_artifact_features(event, expected_features),
+                "artifact_fresh": event["fresh"], "sha256": sha(artifact),
             }
         assert set(found) == set(names)
         assert not set(built).intersection(found)
@@ -224,18 +338,31 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     assert all(x.is_file() for x in (native_lock,native_manifest,native_host_manifest))
     verify_grid_client(native_manifest, native_lock, GRID_HISTORY_CLIENT_REVISION, workspace=True)
     with tempfile.TemporaryDirectory(prefix=".zh-native-terminal-", dir=target.parent) as work:
-        env = {**os.environ, "ARCUM_NATIVE_OFFLINE":"1", "CARGO_TARGET_DIR":str(target)}
+        env = {**build_env, "ARCUM_NATIVE_OFFLINE":"1", "CARGO_TARGET_DIR":str(target),
+               "ARCUM_NATIVE_ARTIFACT_MESSAGES":"1"}
         result = subprocess.run(["sh",str(app/"scripts/build-native-grid.sh"),str(Path(work)/"build")],
                                 cwd=source,env=env,capture_output=True,text=True,timeout=240)
         if result.returncode:
             raise RuntimeError("selected native Terminal build failed: " + result.stderr[-2000:])
-        for name in ("arcum-zh-host","zh-t4-worker"):
+        names = {"arcum-zh-host", "zh-t4-worker"}
+        found = {}
+        for event in cargo_events(result.stdout):
+            name = event.get("target", {}).get("name")
+            if name not in names or not event.get("executable"):
+                continue
+            assert name not in found and "arcum-zh-host" in event["package_id"]
+            found[name] = event
+        assert set(found) == names
+        for name, event in found.items():
             artifact=(target/"release"/name).resolve(strict=True)
+            assert Path(event["executable"]).resolve(strict=True) == artifact
             assert artifact.is_relative_to(target) and artifact.name==name
             built[name]=artifact,{"package_id":"arcum-zh-host native-grid",
                 "manifest":"apps/arcum-terminal-v4/Cargo.native.toml",
                 "manifest_sha256":sha(native_manifest),"host_manifest_sha256":sha(native_host_manifest),
                 "lock_sha256":sha(native_lock),"features":["native-grid"],
+                "resolved_features":verify_artifact_features(event, ["native-grid"]),
+                "artifact_fresh":event["fresh"],
                 "grid_client_revision": GRID_HISTORY_CLIENT_REVISION,"sha256":sha(artifact)}
     if legacy:
         # Standalone native configuration validator is built from its own
@@ -247,22 +374,18 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         assert dep["git"] == GRID_REPOSITORY and dep["rev"] == GRID_HISTORY_CLIENT_REVISION
         client_sources = [p["source"] for p in tomllib.loads(validator_lock.read_text())["package"] if p["name"] == "libssdb"]
         assert client_sources == [f"git+{GRID_REPOSITORY}?rev={GRID_HISTORY_CLIENT_REVISION}#{GRID_HISTORY_CLIENT_REVISION}"]
-        command = ["cargo", "build", "--locked", "--offline", "--release",
+        command = [str(cargo), "build", "--locked", "--offline", "--release",
                    "--manifest-path", str(validator_manifest), "--target-dir", str(target),
                    "--package", "zh-terminal-native", "--bin", "validate_staged_configuration",
                    "--bin", "probe_ordinary_recovery", "--message-format=json"]
-        result = subprocess.run(command, cwd=source, capture_output=True, text=True, timeout=240)
+        result = subprocess.run(command, cwd=source, env=build_env, capture_output=True, text=True, timeout=240)
         if result.returncode:
             raise RuntimeError("selected native configuration validator build failed: " + result.stderr[-2000:])
         names = {"validate_staged_configuration", "probe_ordinary_recovery"}
         found = {}
-        for line in result.stdout.splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for event in cargo_events(result.stdout):
             name = event.get("target", {}).get("name")
-            if event.get("reason") != "compiler-artifact" or not event.get("executable") or name not in names:
+            if not event.get("executable") or name not in names:
                 continue
             assert "zh-terminal-native" in event["package_id"] and name not in found
             artifact = Path(event["executable"]).resolve(strict=True)
@@ -270,9 +393,13 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
             found[name] = artifact, {"package_id": event["package_id"],
                 "manifest": "integrations/terminal-native/Cargo.toml", "manifest_sha256": sha(validator_manifest),
                 "lock_sha256": sha(validator_lock), "grid_client_revision": GRID_HISTORY_CLIENT_REVISION,
-                "sha256": sha(artifact)}
+                "resolved_features": verify_artifact_features(event, []),
+                "artifact_fresh": event["fresh"], "sha256": sha(artifact)}
         assert set(found) == names and not set(built).intersection(found)
         built.update(found)
+    assert amf_runtime_features == AMF_RUNTIME_FEATURES
+    assert sha(cargo) == toolchain["cargo"]["executable_sha256"]
+    assert sha(rustc) == toolchain["rustc"]["executable_sha256"]
     assert sha(ssdb)==ssdb_pin
     assert sha(evidence)==evidence_pin
     built["ssdb"]=ssdb,{"source_revision":revision,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
@@ -332,6 +459,8 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         "canonical_grid_revision":revision,
         "terminal_grid_client_revision":GRID_HISTORY_CLIENT_REVISION,
         "artifacts":{name:record for name,(_,record) in built.items()},
+        "build_provenance":{"format":"cargo-resolved-artifact-v1", "toolchain":toolchain,
+                            "amf_canonical_runtime_features":amf_runtime_features},
         "launcher_sha256":scripts,"release_signed":False,"activation_authorized":False,
         "anp_production_ready":False}
     with (stage/"build-receipt.json").open("x") as out:

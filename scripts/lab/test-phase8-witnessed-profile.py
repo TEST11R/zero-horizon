@@ -41,6 +41,7 @@ with tempfile.TemporaryDirectory() as tmp:
         receipt["artifacts"][n].update(features=["native-grid"],grid_client_revision=v["NATIVE_HISTORY_CLIENT"])
     receipt["artifacts"]["ssdb"].update(source_revision=v["WITNESSED_GRID_REVISION"],source_tree=v["WITNESSED_GRID_TREE"],
         build_evidence_sha256="1"*64,witnessed_migration_native_qualified=True,migration_test_log_sha256=v["WITNESSED_MIGRATION_LOG"])
+    runpy.run_path(str(Path(__file__).resolve().with_name("_test-build-provenance-fixture.py")))["add"](receipt)
     rp=stage/"build-receipt.json";rp.write_text(json.dumps(receipt))
     log=root/"build.log";log.write_text("synthetic signature, actual qualified engine bytes\n")
     status=root/"stage.status";status.write_text("STAGE_EXIT=0\n")
