@@ -1,0 +1,102 @@
+"""Read-only ERA build/cleanup preflight. Never performs deletion.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+PERMANENT = (
+    "/var/lib/zero-ssdb", "/var/lib/zero-horizon", "/var/backups",
+    "/etc/systemd/system", "/data/zeromium-build/candidates",
+    "/var/lib/zeromium-lab/checkpoints", "/data/zeromium/ssdb-grid-91f94d0a",
+    "/data/zeromium/zero-app/target/production-state",
+)
+FIELDS = ("Id", "ActiveState", "ExecStart", "WorkingDirectory", "ReadWritePaths",
+          "FragmentPath", "DropInPaths", "RootDirectory", "EnvironmentFiles",
+          "BindPaths", "BindReadOnlyPaths", "ReadOnlyPaths", "ExecStartPre",
+          "ExecStartPost", "ExecStop", "ExecStopPost", "ExecReload", "MainPID")
+
+
+def systemctl(*args):
+    return subprocess.run(["/usr/bin/systemctl", "--system", "--no-pager", *args],
+                          capture_output=True, text=True, check=True, timeout=20).stdout
+
+
+def running():
+    units = json.loads(systemctl("list-units", "--type=service", "--state=active,activating,reloading,deactivating",
+                                 "--output=json"))
+    names = sorted(unit["unit"] for unit in units)
+    if not names or len(names) != len(set(names)):
+        raise ValueError
+    return names
+
+
+def references(block):
+    props = dict(line.split("=", 1) for line in block.splitlines())
+    if not all(k in props for k in FIELDS) or not props["Id"] or not props["ActiveState"]:
+        raise ValueError
+    for key in FIELDS:
+        value = props[key]
+        if key in ("Id", "ActiveState", "MainPID"):
+            continue
+        if key == "WorkingDirectory" and value:
+            if not value.startswith("/"):
+                raise ValueError
+            yield value
+        if key == "ReadWritePaths" and value:
+            for entry in value.split():
+                if not entry.lstrip("-+").startswith("/"):
+                    raise ValueError
+        # Refuse ambiguous systemd escapes rather than inspect a truncated path.
+        if "\\x" in value or "\\ " in value:
+            raise ValueError
+        for match in re.finditer(r"""(?:^|[\s=:"'@+!-])(/[^\s;}"':,]*)""", value):
+            yield match.group(1)
+
+
+def protected():
+    names = running()
+    paths = set(PERMANENT)
+    for start in range(0, len(names), 32):
+        group = names[start:start + 32]
+        raw = systemctl("show", "--all", "--property=" + ",".join(FIELDS), "--", *group)
+        blocks = raw.strip().split("\n\n")
+        if len(blocks) != len(group):
+            raise ValueError
+        for name, block in zip(group, blocks):
+            if "Id=" + name not in block.splitlines():
+                raise ValueError
+            paths.update(references(block))
+    if running() != names:
+        raise ValueError
+    return paths
+
+
+def check(targets, paths):
+    if not targets or not paths:
+        raise ValueError
+    def forms(path):
+        p = Path(path)
+        if not p.is_absolute() or ".." in p.parts or path.startswith("//"):
+            raise ValueError
+        return {p, p.resolve()}
+    refs = {ref for path in paths for ref in forms(path)}
+    for target in targets:
+        if any(c.isspace() for c in target):
+            raise ValueError
+        for candidate in forms(target):
+            if candidate == Path("/") or any(
+                candidate == ref or candidate in ref.parents or ref in candidate.parents
+                for ref in refs
+            ):
+                raise ValueError
+
+
+if __name__ == "__main__":
+    try:
+        check(sys.argv[1:], protected())
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        sys.exit("REFUSED: protected path overlap or incomplete service inspection")

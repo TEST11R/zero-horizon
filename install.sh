@@ -123,6 +123,12 @@ if [ -n "$STAGE_TERMINAL_HOST" ]; then
   [ -n "$REPO_DIR" ] && [ -n "$TERMINAL_BUILD_TARGET" ] || {
     echo "install.sh: staging requires --repo-dir and --terminal-build-target" >&2; exit 2;
   }
+  # ERA only. Refuse before entering either build-only staging helper.
+  if [[ -e /var/lib/zero-ssdb || -e /data/zeromium-build/candidates ||
+        -e /var/backups/zero-horizon-phase8-pre-20261229-054717 ]]; then
+    /usr/bin/python3 -IB "$(dirname -- "${BASH_SOURCE[0]}")/scripts/lab/guard-unit-paths.py" \
+      "$TERMINAL_BUILD_TARGET" "$STAGE_TERMINAL_HOST"
+  fi
   stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-terminal-host.py"
   if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-critical-fence-grid ]; then
     stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-native-grid.py"
