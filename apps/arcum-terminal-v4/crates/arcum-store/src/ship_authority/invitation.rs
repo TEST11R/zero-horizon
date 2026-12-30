@@ -409,6 +409,27 @@ impl ShipInvitationStore {
 }
 
 impl super::runtime_registry::ShipRuntimeRegistry {
+    /// Authenticated Master issuance uses the same native rows and atomic
+    /// audit/fence mutation as every other invitation operation.
+    pub fn issue_human_invitation(
+        &self,
+        master: &ShipContext,
+        request: InvitationRequest,
+        secret: &[u8; 32],
+    ) -> Result<InvitationMetadata, StoreError> {
+        ShipInvitationStore(self.rows().clone()).issue(master, request, secret)
+    }
+
+    pub fn revoke_human_invitation(
+        &self,
+        master: &ShipContext,
+        invitation: Uuid,
+        request: Uuid,
+        now: u64,
+    ) -> Result<InvitationMetadata, StoreError> {
+        ShipInvitationStore(self.rows().clone()).revoke(master, invitation, request, now)
+    }
+
     /// Reconstruct a committed handover only from this registry's current
     /// native rows. Never accept a caller-supplied receipt or issue a session.
     pub fn confirmed_human_admission(

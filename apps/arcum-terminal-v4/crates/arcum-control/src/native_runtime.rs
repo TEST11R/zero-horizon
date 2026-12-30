@@ -352,6 +352,139 @@ fn handover_session(
 }
 
 
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// The request UUID is the immutable issuance ID. A lost response cannot
+// retrieve or mint another secret for that ID. The invitation is not an
+// account/session credential; independent recipient identity is still needed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueInvitation {
+    ship: Uuid,
+    policy_revision: u64,
+    request: Uuid,
+    recipient: Uuid,
+    ttl_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeInvitation {
+    ship: Uuid,
+    policy_revision: u64,
+    invitation: Uuid,
+    request: Uuid,
+}
+
+fn invitation_session(
+    auth: &Auth,
+    account: &VerifiedAccount,
+    ship: Uuid,
+    revision: u64,
+) -> Result<(u64, arcum_domain::ship::ShipContext), StatusCode> {
+    use arcum_domain::ship::{PilotKind, ShipRole};
+    let file = read_private(&auth.path, 262144)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !handover_session(&file, ship, account, at) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let master = auth.registry.select_member(account.user())
+        .map_err(|e| membership_login_status(&e))?;
+    if master.ship_id() != ship || master.policy_revision() != revision
+        || master.role() != ShipRole::Master || master.pilot_kind() != PilotKind::Human
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok((at, master))
+}
+
+fn invitation_status(error: &StoreError) -> StatusCode {
+    if matches!(error, StoreError::Conflict) {
+        StatusCode::CONFLICT
+    } else {
+        membership_login_status(error)
+    }
+}
+
+async fn issue_invitation(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<IssueInvitation>,
+) -> Result<Response, StatusCode> {
+    use arcum_domain::ship_invitation::{InvitationRequest, MAX_INVITATION_TTL};
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if q.request.is_nil() || q.recipient.is_nil()
+        || q.ttl_seconds == 0 || q.ttl_seconds > MAX_INVITATION_TTL
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (at, master) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        if q.recipient == master.user_id() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let expires = at.checked_add(q.ttl_seconds).ok_or(StatusCode::BAD_REQUEST)?;
+        let mut secret = [0u8; 32];
+        File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut secret))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if secret == [0; 32] {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let request = InvitationRequest {
+            id: q.request,
+            recipient: q.recipient,
+            membership: Uuid::new_v4(),
+            issued: at,
+            expires,
+        };
+        let metadata = auth.registry.issue_human_invitation(&master, request, &secret)
+            .map_err(|e| invitation_status(&e))?;
+        // Never reveal the bearer if the session or Master fence changed
+        // across the atomic commit. An orphaned committed intent can be
+        // inspected and revoked, but its secret cannot be recovered.
+        let (end, current) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        if current != master || end < at || end >= expires {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok((StatusCode::CREATED, axum::Json(serde_json::json!({
+            "invitation": metadata, "secret": hex::encode(secret), "session_issued": false
+        }))).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+async fn revoke_invitation(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<RevokeInvitation>,
+) -> Result<Response, StatusCode> {
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if q.invitation.is_nil() || q.request.is_nil() || q.invitation == q.request {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (at, master) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        let metadata = auth.registry.revoke_human_invitation(&master, q.invitation, q.request, at)
+            .map_err(|e| invitation_status(&e))?;
+        let (end, current) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        if current != master || end < at {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(axum::Json(metadata).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectoryQuery {
@@ -724,6 +857,18 @@ fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
             post(pilot_directory)
                 .with_state(auth.clone())
                 .layer(DefaultBodyLimit::max(256)),
+        )
+        .route(
+            "/v4/ship/invitations/issue",
+            post(issue_invitation)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/v4/ship/invitations/revoke",
+            post(revoke_invitation)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(512)),
         )
         .route(
             "/v4/ship/invitations/handover",

@@ -215,6 +215,80 @@ async fn actual_native_operator_directory_router() {
         .unwrap().contains("id=\"pilot-directory\""));
 }
 
+async fn invitation_request(
+    app: &Router, cookie: Option<&HeaderValue>, origin: &str, path: &str, body: Value,
+) -> Response {
+    let mut request = Request::builder().method(Method::POST).uri(path)
+        .header(header::ORIGIN, origin).header(header::CONTENT_TYPE, "application/json");
+    if let Some(cookie) = cookie { request = request.header(header::COOKIE, cookie); }
+    app.clone().oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap()
+}
+
+#[tokio::test]
+async fn actual_native_master_issues_once_and_revokes_invitation() {
+    let f = fixture();
+    let master = login_cookie(&f.app, MASTER_TOKEN).await.expect("existing Master login");
+    let crew = login_cookie(&f.app, CREW_TOKEN).await.expect("existing Crew login");
+    let issue = "/v4/ship/invitations/issue";
+    let revoke = "/v4/ship/invitations/revoke";
+    let id = Uuid::new_v4();
+    let recipient = Uuid::new_v4();
+    let body = json!({"ship":f.ship,"policy_revision":f.policy,
+        "request":id,"recipient":recipient,"ttl_seconds":600});
+    for (cookie, origin, expected) in [
+        (None, ORIGIN, StatusCode::UNAUTHORIZED),
+        (Some(&crew), ORIGIN, StatusCode::FORBIDDEN),
+        (Some(&master), "https://foreign.invalid", StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(invitation_request(&f.app, cookie, origin, issue, body.clone()).await.status(), expected);
+    }
+    for (field, value, expected) in [
+        ("ship", json!(Uuid::new_v4()), StatusCode::FORBIDDEN),
+        ("policy_revision", json!(f.policy-1), StatusCode::FORBIDDEN),
+        ("recipient", json!(f.crew), StatusCode::FORBIDDEN),
+        ("ttl_seconds", json!(0), StatusCode::BAD_REQUEST),
+        ("ttl_seconds", json!(86401), StatusCode::BAD_REQUEST),
+    ] {
+        let mut denied = body.clone();
+        denied[field] = value;
+        assert_eq!(invitation_request(&f.app, Some(&master), ORIGIN, issue, denied).await.status(), expected);
+    }
+    let response = invitation_request(&f.app, Some(&master), ORIGIN, issue, body.clone()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let issued: Value = serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(issued["invitation"]["id"], json!(id));
+    assert_eq!(issued["invitation"]["recipient"], json!(recipient));
+    assert_eq!(issued["invitation"]["issuer"], json!(f.master));
+    assert_eq!(issued["invitation"]["state"], "Pending");
+    assert_eq!(issued["session_issued"], false);
+    assert!(issued["invitation"].get("digest").is_none());
+    let secret = issued["secret"].as_str().unwrap();
+    assert!(secret.len() == 64 && hex::decode(secret).is_ok() && secret != "00".repeat(32));
+    let duplicate = invitation_request(&f.app, Some(&master), ORIGIN, issue, body).await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert!(!String::from_utf8_lossy(&to_bytes(duplicate.into_body(), 8192).await.unwrap()).contains(secret));
+    let view = directory(&f.app, Some(&master), ORIGIN, f.ship, f.policy).await;
+    let bytes = to_bytes(view.into_body(), 262144).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+    let view: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(view["pending"].as_array().unwrap().iter().any(|m| m["id"] == json!(id)));
+    let revoke_body = json!({"ship":f.ship,"policy_revision":f.policy,
+        "invitation":id,"request":Uuid::new_v4()});
+    assert_eq!(invitation_request(&f.app, Some(&crew), ORIGIN, revoke, revoke_body.clone()).await.status(), StatusCode::FORBIDDEN);
+    let response = invitation_request(&f.app, Some(&master), ORIGIN, revoke, revoke_body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+    let revoked: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(revoked["state"], "Revoked");
+    let view = directory(&f.app, Some(&master), ORIGIN, f.ship, f.policy).await;
+    let view: Value = serde_json::from_slice(&to_bytes(view.into_body(), 262144).await.unwrap()).unwrap();
+    assert!(!view["pending"].as_array().unwrap().iter().any(|m| m["id"] == json!(id)));
+    assert_eq!(view["pilots"].as_array().unwrap().len(), 2);
+}
+
 /// Browser interception transports the real product router over private
 /// subprocess pipes. It serves zero synthetic HTTP responses, no local TCP
 /// server, no proxy to live services. Only the test's own native Unix RACK runs.
