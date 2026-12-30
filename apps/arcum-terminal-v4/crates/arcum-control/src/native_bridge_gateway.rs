@@ -112,13 +112,18 @@ fn matching_service(c: &Value, b: &GatewayProviderBinding, p: &Value, n: u64) ->
             .as_u64()
             .is_some_and(|t| t > n && t <= c["expires"].as_u64().unwrap_or(0))
         && c["services"].as_array().is_some_and(|services| {
-            services.iter().any(|s| {
-                s["provider"] == b.kind.canonical_provider()
-                    && s["service"] == p["service"]
+            // The upstream call routes by service and operation. An existential
+            // provider match cannot disambiguate two destinations.
+            let mut routes = services.iter().filter(|s| {
+                s["service"] == p["service"]
                     && s["operations"]
                         .as_array()
                         .is_some_and(|ops| ops.iter().any(|op| op == &p["operation"]))
-            })
+            });
+            routes
+                .next()
+                .is_some_and(|s| s["provider"] == b.kind.canonical_provider())
+                && routes.next().is_none()
         })
 }
 pub(super) async fn catalog(
@@ -243,7 +248,15 @@ fn bound_record(
         .get_connector(ctx, id)
         .map_err(status)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !binding.enabled || record.enabled || record.provider != binding.kind.provider() {
+    if binding.id != id
+        || binding.ship != ctx.ship_id()
+        || record.id != id
+        || record.ship_id != binding.ship
+        || !binding.enabled
+        || record.enabled
+        || record.provider != binding.kind.provider()
+        || (!binding.kind.requires_secret() && record.secret_ref_id.is_some())
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     if binding.kind.requires_secret() {
@@ -280,6 +293,10 @@ pub(super) async fn invoke(
         if !matching_service(&canonical, &binding, &q.params, n) {
             return Err(StatusCode::FORBIDDEN);
         }
+        // Avoid spending a Pilot approval on a call this transport cannot make.
+        if let Err(e) = generic_provider_route(binding.kind) {
+            return Ok(error(e));
+        }
         let payload = json!({"provider_id":q.provider_id,"params":q.params});
         match automation::gate_ai(
             &s,
@@ -299,6 +316,7 @@ pub(super) async fn invoke(
             .as_u64()
             .ok_or(StatusCode::BAD_REQUEST)?;
         let result = fenced_provider_call(
+            binding.kind,
             || provider_current(&s, &a, &ctx, &binding, &record, deadline),
             || upstream(&s, &a, &ctx, "amf/call", q.params),
         );
@@ -340,13 +358,26 @@ fn provider_current(
     valid == Ok(true) && now().is_some_and(|at| at < deadline)
 }
 
+// A Vault MAC, catalogue match or RECORDER pending reservation cannot
+// substitute for witnessed consumption, isolated use and verified closure.
+// Generic AMF has no such response contract. Keep new kinds closed by default.
+fn generic_provider_route(kind: GatewayProviderKind) -> Result<(), AmfUpstreamError> {
+    if kind == GatewayProviderKind::LocalLlm && !kind.requires_secret() {
+        Ok(())
+    } else {
+        Err(AmfUpstreamError::Unavailable)
+    }
+}
+
 // A provider test crosses the existing canonical execution boundary too.
 // Check current local custody immediately before dispatch and independently
 // before disclosing the result. A denied/uncertain call is never retried.
 fn fenced_provider_call(
+    kind: GatewayProviderKind,
     mut current: impl FnMut() -> bool,
     call: impl FnOnce() -> Result<Value, AmfUpstreamError>,
 ) -> Result<Value, AmfUpstreamError> {
+    generic_provider_route(kind)?;
     if !current() {
         return Err(AmfUpstreamError::Denied);
     }
@@ -393,6 +424,7 @@ pub(super) async fn test_provider(
         }
         let deadline = probe["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
         let result = fenced_provider_call(
+            binding.kind,
             || still_current(deadline),
             || upstream(&s, &a, &ctx, "amf/call", probe),
         );
@@ -451,6 +483,40 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_match_cannot_authorize_generic_vault_dispatch() {
+        for kind in [GatewayProviderKind::OpenAi, GatewayProviderKind::HuggingFace] {
+            let mut binding = GatewayProviderBinding {
+                id: Uuid::new_v4(),
+                ship: Uuid::new_v4(),
+                kind,
+                enabled: true,
+                revision: 1,
+            };
+            for operation in ["health", "provider.health", "ai.infer"] {
+                let mut catalogue = json!({
+                    "revision":7, "digest":"ab".repeat(32), "expires":100,
+                    "guard":"required_per_call", "anp_ready":false,
+                    "services":[{"service":"example", "provider":kind.canonical_provider(),
+                                 "operations":[operation]}]
+                });
+                let params = json!({"revision":7, "digest":"ab".repeat(32), "expires":90,
+                                    "service":"example", "operation":operation});
+                assert!(matching_service(&catalogue, &binding, &params, 50));
+                assert_eq!(
+                    fenced_provider_call(kind, || true, || panic!("unexpected dispatch")),
+                    Err(AmfUpstreamError::Unavailable)
+                );
+                catalogue["services"].as_array_mut().unwrap().push(json!({
+                    "service":"example", "provider":"ai.local-llm", "operations":[operation]
+                }));
+                binding.kind = GatewayProviderKind::LocalLlm;
+                assert!(!matching_service(&catalogue, &binding, &params, 50));
+                binding.kind = kind;
+            }
+        }
+    }
+
+    #[test]
     fn probe_never_dispatches_or_discloses_on_lost_current_custody() {
         use std::cell::Cell;
         for (checks, call_error, expected, expected_calls) in [
@@ -472,6 +538,7 @@ mod tests {
             let observed = Cell::new(0);
             let calls = Cell::new(0);
             let result = fenced_provider_call(
+                GatewayProviderKind::LocalLlm,
                 || {
                     let n = observed.get();
                     observed.set(n + 1);
