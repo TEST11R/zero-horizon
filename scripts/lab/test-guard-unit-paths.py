@@ -82,6 +82,25 @@ ReadOnlyPaths="""
                 guard["check"](["/var/tmp/disposable/target"],
                                list(guard["references"](block.replace(old, new, 1))))
 
+    def test_owner_exclusions(self):
+        # Lexical fixture only. Do not resolve or inspect installed paths.
+        from unittest.mock import patch
+        paths = (
+            "/data/gpt-zero", "/data/zero-app", "/www", "/data/v3/aapanel",
+            "/home/ubuntu/zeromium-owner-keys", "/data/zeromium-build/live-apps-grok",
+            "/data/zeromium-build/evidence", "/data/zeromium-build/checkpoints",
+            "/data/zeromium-build/backups",
+            "/data/zeromium-build/candidates", "/var/lib/zeromium-lab/checkpoints",
+            "/var/backups",
+        )
+        with patch.object(Path, "resolve", lambda p: p):
+            for path in paths:
+                self.assertIn(path, guard["PERMANENT"])
+                for target in (path, str(Path(path).parent), path + "/nested/target"):
+                    with self.subTest(target=target), self.assertRaises(ValueError):
+                        guard["check"]([target], guard["PERMANENT"])
+            guard["check"](["/data/zeromium-build/disposable/target"], guard["PERMANENT"])
+
     def test_permanent_and_alias(self):
         with self.assertRaises(ValueError):
             guard["check"](["/var/lib/zero-ssdb/state"], guard["PERMANENT"])

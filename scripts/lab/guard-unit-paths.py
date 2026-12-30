@@ -9,6 +9,10 @@ import subprocess
 import sys
 
 PERMANENT = (
+    "/data/gpt-zero", "/data/zero-app", "/www", "/data/v3/aapanel",
+    "/home/ubuntu/zeromium-owner-keys", "/data/zeromium-build/live-apps-grok",
+    "/data/zeromium-build/evidence", "/data/zeromium-build/checkpoints",
+    "/data/zeromium-build/backups",
     "/var/lib/zero-ssdb", "/var/lib/zero-horizon", "/var/backups",
     "/etc/systemd/system", "/data/zeromium-build/candidates",
     "/var/lib/zeromium-lab/checkpoints", "/data/zeromium/ssdb-grid-91f94d0a",
