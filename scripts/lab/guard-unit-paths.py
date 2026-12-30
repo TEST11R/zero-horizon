@@ -44,6 +44,10 @@ DOCKER_START = (
 )
 
 
+CLOUD_CORE = "/opt/sentinelx-cloud-core/.venv/bin/sentinelx-cloud-core"
+CLOUD_ORIGIN = "https://mcp.sentinelx.app"
+
+
 def systemctl(*args):
     return subprocess.run(["/usr/bin/systemctl", "--system", "--no-pager", *args],
                           capture_output=True, text=True, check=True, timeout=20).stdout
@@ -98,6 +102,15 @@ def references(block):
                 and value.startswith(DOCKER_START) and value.endswith(" }")):
             # Socket activation only. Scan both binaries, the socket and all remaining metadata.
             value = value.replace(" fd:// ", " ", 1)
+        if props["Id"] == "sentinelx-cloud-core.service" and key == "ExecStart":
+            prefix = "{ path=" + CLOUD_CORE + " ; argv[]="
+            if value.startswith(prefix) and value.endswith(" }"):
+                argv, sep, metadata = value[len(prefix):].partition(" ; ignore_errors=")
+                args = argv.split(" ")
+                if (sep and args[0] == CLOUD_CORE and args.count(CLOUD_ORIGIN) == 1
+                        and ";" not in argv and "{" not in argv and "}" not in argv):
+                    args.remove(CLOUD_ORIGIN)
+                    value = prefix + " ".join(args) + sep + metadata
         for match in re.finditer(r"""(?:^|[\s=:"'@+!-])(/[^\s;}"':,]*)""", value):
             yield match.group(1)
 

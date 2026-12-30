@@ -108,6 +108,30 @@ ReadOnlyPaths="""
             with self.subTest(change=new), self.assertRaises(ValueError):
                 guard["check"](safe, list(guard["references"](block.replace(old, new, 1))))
 
+    def test_cloud_core_standalone_origin(self):
+        exe = "/opt/sentinelx-cloud-core/.venv/bin/sentinelx-cloud-core"
+        origin = "https://mcp.sentinelx.app"
+        fields = dict.fromkeys(guard["CORE"], "")
+        fields.update(Id="sentinelx-cloud-core.service", ActiveState="active",
+                      SubState="running", MainPID="123",
+                      ExecStart=("{ path=" + exe + " ; argv[]=" + exe + " /before " +
+                                 origin + " --file=/after ; ignore_errors=no ; pid=123 }"))
+        block = "\n".join(f"{k}={v}" for k, v in fields.items())
+        refs = list(guard["references"](block))
+        safe = ["/var/tmp/disposable/target"]
+        guard["check"](safe, refs)
+        for path in (exe, "/before", "/after"):
+            self.assertIn(path, refs)
+        for old, new in (("sentinelx-cloud-core.service", "other.service"),
+                         ("ExecStart=", "ExecStart={ path=/other ; }\nExecReload="),
+                         ("path=" + exe, "path=/other"), ("argv[]=" + exe, "argv[]=/other"),
+                         (origin, origin + "/"), (origin, origin + "?a=1"),
+                         (origin, origin + ".invalid"), (origin, "--origin=" + origin),
+                         (origin, origin + " " + origin), (origin, "//mcp.sentinelx.app"),
+                         (origin, origin + " //other")):
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                guard["check"](safe, list(guard["references"](block.replace(old, new, 1))))
+
     def test_owner_exclusions(self):
         # Lexical fixture only. Do not resolve or inspect installed paths.
         from unittest.mock import patch
