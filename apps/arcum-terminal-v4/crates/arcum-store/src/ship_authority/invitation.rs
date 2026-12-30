@@ -443,3 +443,49 @@ impl super::runtime_registry::ShipRuntimeRegistry {
         })
     }
 }
+
+impl super::runtime_registry::ShipRuntimeRegistry {
+    /// Recipient-side confirmation for an independently authenticated account.
+    /// No invitation metadata or Master audit intent leaves this boundary.
+    pub fn confirm_recipient_login(
+        &self,
+        user: Uuid,
+        invitation: Uuid,
+        request: Uuid,
+        policy: u64,
+    ) -> Result<(), StoreError> {
+        let scope = self.reader().scope;
+        if scope.policy_revision != policy || invitation.is_nil() || request.is_nil() {
+            return Err(StoreError::Denied);
+        }
+        let snap = self.reader().snapshot(scope)?;
+        let member = snap.domain.select(user).map_err(|_| StoreError::Denied)?;
+        if member.role() != ShipRole::Crew
+            || member.pilot_kind() != PilotKind::Human
+            || member.membership_revision() != 1
+            || member.policy_revision() != policy
+        {
+            return Err(StoreError::Denied);
+        }
+        // read_intent verifies the consumed invitation, issuer, recipient,
+        // membership, original expiry and single policy transition.
+        let intent = ShipInvitationStore(self.rows().clone())
+            .read_intent(&snap, request)?
+            .ok_or(StoreError::Denied)?;
+        if intent.action != InvitationAction::Redeemed
+            || intent.invitation != invitation
+            || intent.actor != user
+            || intent.recipient != user
+            || intent.membership != member.membership_id()
+            || intent.committed_policy_revision != policy
+        {
+            return Err(StoreError::Denied);
+        }
+        let issuer = snap.domain.select(intent.issuer).map_err(|_| StoreError::Denied)?;
+        snap.domain.require_master(&issuer).map_err(|_| StoreError::Denied)?;
+        if issuer.pilot_kind() != PilotKind::Human {
+            return Err(StoreError::Denied);
+        }
+        self.rows().recheck(&snap)
+    }
+}

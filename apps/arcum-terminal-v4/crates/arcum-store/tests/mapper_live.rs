@@ -2203,6 +2203,17 @@ fn native_human_invitation_cas_and_restart() {
     let current = arcum_store::ship_authority::runtime_registry::ShipRuntimeRegistry::open(
         &registry, receipt.new_scope, &a,
     ).unwrap();
+    let login = |user, invitation, request, policy| {
+        current.confirm_recipient_login(user, invitation, request, policy)
+    };
+    let policy = pilot.policy_revision();
+    let user = pilot.user_id();
+    let redeemed = receipt.intent.request;
+    login(user, admission.id, redeemed, policy).unwrap();
+    assert!(login(ctx.user_id(), admission.id, redeemed, policy).is_err());
+    assert!(login(user, revoked.id, redeemed, policy).is_err());
+    assert!(login(user, admission.id, admission.id, policy).is_err());
+    assert!(login(user, admission.id, redeemed, policy - 1).is_err());
     let read = |actor, invitation, request| {
         current.confirmed_human_admission(actor, invitation, request)
     };

@@ -474,6 +474,25 @@ fn select_login_member(
 #[serde(deny_unknown_fields)]
 struct Login {
     token: String,
+    invitation: Option<Uuid>,
+    redemption: Option<Uuid>,
+    policy_revision: Option<u64>,
+}
+
+impl Login {
+    // Optional receipt pins constrain an existing operator login. They are
+    // never identity evidence and a partial set cannot fall back to login.
+    fn admission(&self) -> Result<Option<(Uuid, Uuid, u64)>, StatusCode> {
+        match (self.invitation, self.redemption, self.policy_revision) {
+            (None, None, None) => Ok(None),
+            (Some(id), Some(request), Some(policy))
+                if !id.is_nil() && !request.is_nil() && id != request && policy > 1 =>
+            {
+                Ok(Some((id, request, policy)))
+            }
+            _ => Err(StatusCode::FORBIDDEN),
+        }
+    }
 }
 async fn login(
     State(auth): State<Arc<Auth>>,
@@ -483,6 +502,9 @@ async fn login(
     if !origin_matches(&headers, &auth) {
         return login_failure(StatusCode::UNAUTHORIZED);
     }
+    let Ok(admission) = login.admission() else {
+        return login_failure(StatusCode::FORBIDDEN);
+    };
     let Some(raw) = parse_account_token(&login.token) else {
         return login_failure(StatusCode::UNAUTHORIZED);
     };
@@ -499,7 +521,16 @@ async fn login(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .ok_or(StatusCode::UNAUTHORIZED)?;
         select_login_member(
-            || auth.registry.select_member(a.user()).map(|_| ()),
+            || match admission {
+                None => auth.registry.select_member(a.user()).map(|_| ()),
+                Some((id, request, policy)) => {
+                    let file = read_private(&auth.path, 262144).map_err(|_| StoreError::Denied)?;
+                    if !handover_session(&file, auth.ship, &a, now().ok_or(StoreError::Denied)?) {
+                        return Err(StoreError::Denied);
+                    }
+                    auth.registry.confirm_recipient_login(a.user(), id, request, policy)
+                }
+            },
             || std::thread::sleep(Duration::from_millis(500)),
         )
         .map_err(|e| membership_login_status(&e))?;
@@ -511,6 +542,13 @@ async fn login(
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if current.user() != a.user() || current.expires() != a.expires() {
             return Err(StatusCode::UNAUTHORIZED);
+        }
+        if admission.is_some() {
+            let file = read_private(&auth.path, 262144)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if !handover_session(&file, auth.ship, &a, now().ok_or(StatusCode::UNAUTHORIZED)?) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
         }
         Ok(current)
     })
@@ -901,6 +939,27 @@ async fn serve_native_inner(
 #[cfg(test)]
 mod login_reliability_tests {
     use super::*;
+
+    #[test]
+    fn invitation_login_requires_complete_pins_and_independent_token() {
+        let mut login = Login {
+            token: String::new(),
+            invitation: None,
+            redemption: None,
+            policy_revision: None,
+        };
+        assert_eq!(login.admission(), Ok(None));
+        login.invitation = Some(Uuid::new_v4());
+        assert!(login.admission().is_err());
+        login.redemption = login.invitation;
+        login.policy_revision = Some(2);
+        assert!(login.admission().is_err());
+        login.redemption = Some(Uuid::new_v4());
+        assert!(login.admission().unwrap().is_some());
+        assert!(parse_account_token(&login.token).is_none());
+        login.policy_revision = Some(1);
+        assert!(login.admission().is_err());
+    }
 
     #[test]
     fn native_identity_uses_one_exact_nonzero_account_token() {
