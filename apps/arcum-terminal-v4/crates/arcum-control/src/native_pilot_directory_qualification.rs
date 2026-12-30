@@ -386,7 +386,7 @@ async fn actual_native_recipient_redemption_requires_verified_human_and_reconcil
     assert_eq!(redeem_request(&f, None, ORIGIN, body.clone()).await.status(), StatusCode::UNAUTHORIZED);
     // Account token alone lacks current Human class and canonical binding.
     assert_eq!(redeem_request(&f, Some(RECIPIENT_TOKEN), ORIGIN, body.clone()).await.status(), StatusCode::FORBIDDEN);
-    for invalid in 0..5 {
+    for invalid in 0..7 {
         let mut b = synthetic_binding(&f, RECIPIENT_TOKEN, f.recipient);
         match invalid {
             0 => b.class.clear(),
@@ -394,6 +394,8 @@ async fn actual_native_recipient_redemption_requires_verified_human_and_reconcil
             2 => b.recipient = f.other_recipient,
             3 => b.session_pin = token_hash(&OTHER_RECIPIENT_TOKEN),
             4 => b.subject.clear(),
+            5 => b.expires = now().unwrap().saturating_sub(1),
+            6 => b.ship = Uuid::new_v4(),
             _ => unreachable!(),
         }
         *proof.0.lock().unwrap() = Some(b);
@@ -474,8 +476,11 @@ async fn actual_native_recipient_redemption_requires_verified_human_and_reconcil
     let automation = ShipAutomationStore::open(&routes, scope, &f.connection).unwrap();
     let events = automation.list_events(&master, 16).unwrap();
     assert!(events.iter().any(|e| e.id == request && e.topic == "pilot.invitation_redeemed" && e.actor_pilot_id == f.recipient));
+    assert!(invites.redeem_authenticated(f.invitation, Uuid::new_v4(), f.recipient, &[91;32], now().unwrap()).is_err());
     let registry = ShipRuntimeRegistry::open(&routes, scope, &f.connection).unwrap();
     assert_eq!(registry.select_member(f.master).unwrap(), master);
+    // A membership receipt does not activate the operating policy or mounts.
+    assert!(!matches!(registry.operating_mode(&master), Ok("READY")));
     registry.confirm_recipient_login(f.recipient, f.invitation, request, new_policy).unwrap();
     assert!(registry.confirm_recipient_login(f.other_recipient, f.invitation, request, new_policy).is_err());
     assert!(registry.confirm_recipient_login(f.recipient, f.invitation, request, f.policy).is_err());
