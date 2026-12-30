@@ -12,7 +12,7 @@ use arcum_infra::v1::Identity;
 use arcum_store::{
     StoreError,
     commercial::ship::ShipCommercial,
-    mapper::{Purpose, RackRoute},
+    mapper::{Purpose, RackRoute, ScopeKey},
     route_registry::RouteRegistry,
     ship_authority::runtime_registry::ShipRuntimeRegistry,
 };
@@ -129,11 +129,59 @@ impl SessionRecord {
 struct SessionFile {
     sessions: Vec<SessionRecord>,
 }
+/// Independent identity authority boundary for pre-member invitation
+/// redemption. The verifier must establish a fresh canonical Auth Human
+/// class, exact issuer/tenant/subject, and owner-approved subject→Terminal UUID
+/// mapping bound to the already verified operator session and active Ship.
+/// It is not a credential issuer, a request parser, or a local fallback.
+/// No production verifier is configured by the current runtime.
+#[derive(Clone)]
+struct RecipientIdentityBinding {
+    issuer: String,
+    tenant: String,
+    subject: String,
+    class: String,
+    recipient: Uuid,
+    ship: Uuid,
+    session_pin: [u8; 32],
+    revision: u64,
+    observed_at: u64,
+    expires: u64,
+}
+
+trait RecipientIdentityVerifier: Send + Sync {
+    fn verify_current(&self, pin: &[u8; 32], now: u64) -> Option<RecipientIdentityBinding>;
+}
+
+impl RecipientIdentityBinding {
+    fn admits(&self, account: &VerifiedAccount, ship: Uuid, pin: &[u8; 32], at: u64) -> bool {
+        let subject = self.subject.strip_prefix("prn_");
+        self.class == "human"
+            && valid_origin(&self.issuer)
+            && !self.tenant.is_empty() && self.tenant.len() <= 128
+            && self.tenant.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && subject.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.recipient == account.user() && !self.recipient.is_nil()
+            && self.ship == ship && account.active_ship_id() == Some(ship)
+            && self.revision > 0 && self.observed_at == at
+            && at < self.expires && self.expires <= account.expires()
+            && same_hash(&self.session_pin, pin)
+    }
+
+    fn same_binding(&self, other: &Self) -> bool {
+        self.issuer == other.issuer && self.tenant == other.tenant
+            && self.subject == other.subject && self.class == other.class
+            && self.recipient == other.recipient && self.ship == other.ship
+            && self.revision == other.revision && self.expires == other.expires
+            && same_hash(&self.session_pin, &other.session_pin)
+    }
+}
 struct Auth {
     path: PathBuf,
     ship: Uuid,
     origin: String,
     registry: ShipRuntimeRegistry,
+    recipient_verifier: Option<Arc<dyn RecipientIdentityVerifier>>,
     slots: Arc<tokio::sync::Semaphore>,
     login_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -482,6 +530,102 @@ async fn revoke_invitation(
             return Err(StatusCode::FORBIDDEN);
         }
         Ok(axum::Json(metadata).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+/// Source-only recipient admission. Actual independent Human binding is
+/// required; absence is not permission to derive identity from an invite.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemInvitation {
+    ship: Uuid,
+    policy_revision: u64,
+    invitation: Uuid,
+    request: Uuid,
+    secret: String,
+}
+
+fn recipient_binding(
+    auth: &Auth,
+    account: &VerifiedAccount,
+    ship: Uuid,
+) -> Result<(u64, RecipientIdentityBinding), StatusCode> {
+    let verifier = auth.recipient_verifier.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let file = read_private(&auth.path, 262144).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !handover_session(&file, ship, account, at) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let pin = account.session_pin().ok_or(StatusCode::UNAUTHORIZED)?;
+    let binding = verifier.verify_current(pin, at).ok_or(StatusCode::FORBIDDEN)?;
+    if !binding.admits(account, ship, pin, at) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok((at, binding))
+}
+
+async fn redeem_invitation(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<RedeemInvitation>,
+) -> Result<Response, StatusCode> {
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if q.policy_revision == 0 || q.invitation.is_nil() || q.request.is_nil()
+        || q.invitation == q.request || q.secret.len() != 64
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut secret = [0u8; 32];
+    if hex::decode_to_slice(&q.secret, &mut secret).is_err() || secret == [0; 32] {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (start, first) = recipient_binding(&auth, &account, q.ship)?;
+        // Fresh independent binding and original operator-session recheck
+        // before the only durable attempt. The native CAS itself checks the
+        // exact expected scope, issuer, single-use secret, expiry and replay.
+        let (at, current) = recipient_binding(&auth, &account, q.ship)?;
+        if at < start || !first.same_binding(&current) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let scope = ScopeKey { tenant: q.ship, purpose: Purpose::TenantAuthority,
+            policy_revision: q.policy_revision };
+        let receipt = auth.registry.redeem_human_invitation(
+            scope, q.invitation, q.request, current.recipient, &secret, at,
+        ).map_err(|e| invitation_status(&e))?;
+        // Never retry an unknown committed result or authorize the new
+        // scope with the old registry. If identity changes while committing,
+        // withhold the receipt; owner reconciliation can recover the native
+        // immutable intent independently. This is not cross-authority CAS.
+        let (end, final_binding) = recipient_binding(&auth, &account, q.ship)?;
+        if end < at || !current.same_binding(&final_binding) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if receipt.new_scope.tenant != q.ship
+            || receipt.new_scope.purpose != Purpose::TenantAuthority
+            || q.policy_revision.checked_add(1) != Some(receipt.new_scope.policy_revision)
+            || receipt.invitation.id != q.invitation
+            || receipt.invitation.recipient != current.recipient
+            || receipt.invitation.state != arcum_domain::ship_invitation::InvitationState::Consumed
+            || receipt.intent.request != q.request
+            || receipt.intent.invitation != q.invitation
+            || receipt.intent.actor != current.recipient
+            || receipt.intent.committed_policy_revision != receipt.new_scope.policy_revision
+            || receipt.intent.action != arcum_store::ship_authority::invitation::InvitationAction::Redeemed
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok((StatusCode::ACCEPTED, axum::Json(serde_json::json!({
+            "ship":q.ship, "recipient":current.recipient, "invitation":q.invitation,
+            "redemption":q.request, "policy_revision":receipt.new_scope.policy_revision,
+            "route_reconciliation_required":true, "session_issued":false
+        }))).into_response())
     }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 
@@ -871,6 +1015,12 @@ fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
                 .layer(DefaultBodyLimit::max(512)),
         )
         .route(
+            "/v4/ship/invitations/redeem",
+            post(redeem_invitation)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
             "/v4/ship/invitations/handover",
             post(confirmed_handover)
                 .with_state(auth.clone())
@@ -1064,6 +1214,7 @@ async fn serve_native_inner(
         ship: scope.tenant,
         origin: cfg.https_origin,
         registry: registry.clone(),
+        recipient_verifier: None,
         slots: Arc::new(tokio::sync::Semaphore::new(16)),
         login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     });

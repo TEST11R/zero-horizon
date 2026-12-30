@@ -430,6 +430,27 @@ impl super::runtime_registry::ShipRuntimeRegistry {
         ShipInvitationStore(self.rows().clone()).revoke(master, invitation, request, now)
     }
 
+    /// The trusted caller supplies the independently authenticated Human
+    /// recipient UUID, never a browser-supplied identity. The old registry
+    /// is fenced after successful commitment; owner reconciliation remains
+    /// required before a recipient can use the new scope.
+    pub fn redeem_human_invitation(
+        &self,
+        expected_scope: ScopeKey,
+        invitation: Uuid,
+        request: Uuid,
+        authenticated_recipient: Uuid,
+        secret: &[u8; 32],
+        now: u64,
+    ) -> Result<InvitationReceipt, StoreError> {
+        if expected_scope != self.reader().scope {
+            return Err(StoreError::Denied);
+        }
+        ShipInvitationStore(self.rows().clone()).redeem_authenticated(
+            invitation, request, authenticated_recipient, secret, now,
+        )
+    }
+
     /// Reconstruct a committed handover only from this registry's current
     /// native rows. Never accept a caller-supplied receipt or issue a session.
     pub fn confirmed_human_admission(
