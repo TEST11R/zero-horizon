@@ -12,7 +12,7 @@
     "puppeteer-core": "26.0.0"
   },
   "scripts": {
-    "test": "node test.mjs && node bridge-read-test.mjs && node terminal-wire-test.mjs",
+    "test": "node test.mjs && node bridge-read-test.mjs && node terminal-wire-test.mjs && node pilot-directory-read-test.mjs && node pilot-invitation-ui-test.mjs",
     "test:browser": "node inventory-browser-test.mjs && node browser-test.mjs && node transfer-browser-test.mjs",
     "stage": "node stage-assets.mjs"
   }
