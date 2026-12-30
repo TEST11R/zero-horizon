@@ -34,10 +34,65 @@ pub(super) fn prepare_enrollment_event(
     now: u64,
     event_kind: EnrollmentEventKind,
 ) -> std::result::Result<(Option<(u64, u64)>, super::access::Row), StoreError> {
-    use super::access::{NativeRows, typed_row};
     if !is_master(ctx) || ctx.ship_id() != reader.scope.tenant || request.is_nil() || now == 0 {
         return Err(StoreError::Denied);
     }
+    let (topic, summary, source) = match event_kind {
+        EnrollmentEventKind::Enrolled => (
+            "server.enrolled",
+            "Signed device enrolled under Master-issued token",
+            "signed_device_claim",
+        ),
+        EnrollmentEventKind::Renewed => (
+            "server.enrollment_renewed",
+            "Signed device renewed its read-only generation under Master-issued token",
+            "signed_device_renewal",
+        ),
+        EnrollmentEventKind::Revoked => (
+            "server.enrollment_revoked",
+            "Master revoked exact enrolled device generation",
+            "master_revocation",
+        ),
+    };
+    let event = ShipEvent {
+        id: request,
+        ship_id: ctx.ship_id(),
+        topic: topic.into(),
+        actor_pilot_id: ctx.user_id(),
+        actor_kind: ctx.pilot_kind(),
+        authorized_by_master_id: Some(ctx.user_id()),
+        summary: summary.into(),
+        payload_json: json!({"source":source,"resource_id":resource,
+            "connector_id":connector,"generation_id":generation,"read_only":true}),
+        created_at: now,
+    };
+    prepare_master_event(reader, snap, ctx, &event)
+}
+
+/// Reserve the canonical bounded Activity row under the same native fence as
+/// a Master-authorized operation. The caller includes this returned row in its
+/// atomic write alongside the operation's immutable intent.
+pub(super) fn prepare_master_event(
+    reader: &ShipAuthorityReader,
+    snap: &Snapshot,
+    ctx: &ShipContext,
+    event: &ShipEvent,
+) -> std::result::Result<(Option<(u64, u64)>, super::access::Row), StoreError> {
+    use super::access::{NativeRows, typed_row};
+    if !is_master(ctx)
+        || snap.domain.require_master(ctx).is_err()
+        || ctx.ship_id() != reader.scope.tenant
+        || event.ship_id != ctx.ship_id()
+        || event.authorized_by_master_id != Some(ctx.user_id())
+        || event.id.is_nil()
+        || event.actor_pilot_id.is_nil()
+        || event.created_at == 0
+        || !valid_topic(&event.topic)
+        || !valid_text(&event.summary, 300)
+    {
+        return Err(StoreError::Denied);
+    }
+    let request = event.id;
     let owner = format!("@ship-event/{}", ctx.ship_id());
     let rows = NativeRows(reader.clone()).list::<ShipEvent>(snap, &owner, "SHIP_EVENT_V1")?;
     if rows.len() > RETAIN_LOGS {
@@ -76,42 +131,13 @@ pub(super) fn prepare_enrollment_event(
     } else {
         (None, 1)
     };
-    let (topic, summary, source) = match event_kind {
-        EnrollmentEventKind::Enrolled => (
-            "server.enrolled",
-            "Signed device enrolled under Master-issued token",
-            "signed_device_claim",
-        ),
-        EnrollmentEventKind::Renewed => (
-            "server.enrollment_renewed",
-            "Signed device renewed its read-only generation under Master-issued token",
-            "signed_device_renewal",
-        ),
-        EnrollmentEventKind::Revoked => (
-            "server.enrollment_revoked",
-            "Master revoked exact enrolled device generation",
-            "master_revocation",
-        ),
-    };
-    let event = ShipEvent {
-        id: request,
-        ship_id: ctx.ship_id(),
-        topic: topic.into(),
-        actor_pilot_id: ctx.user_id(),
-        actor_kind: ctx.pilot_kind(),
-        authorized_by_master_id: Some(ctx.user_id()),
-        summary: summary.into(),
-        payload_json: json!({"source":source,"resource_id":resource,
-            "connector_id":connector,"generation_id":generation,"read_only":true}),
-        created_at: now,
-    };
     let row = typed_row(
         format!("@ship-event/{request}"),
         owner,
         "SHIP_EVENT_V1",
         "ACTIVE",
         rev,
-        &event,
+        event,
     )?
     .with_event_sequence(seq)?;
     Ok((reuse, row))

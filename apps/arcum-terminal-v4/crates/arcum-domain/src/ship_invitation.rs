@@ -89,6 +89,9 @@ impl HumanInvitation {
         secret: &[u8; 32],
     ) -> Result<Self, InvitationDenied> {
         snapshot.require_master(issuer).map_err(|_| InvitationDenied)?;
+        if issuer.pilot_kind() != PilotKind::Human {
+            return Err(InvitationDenied);
+        }
         let record = Self {
             id: request.id,
             ship: issuer.ship_id(),
@@ -173,7 +176,8 @@ impl HumanInvitation {
         }
         let issuer = snapshot.select(self.issuer).map_err(|_| InvitationDenied)?;
         snapshot.require_master(&issuer).map_err(|_| InvitationDenied)?;
-        if issuer.ship_id() != self.ship
+        if issuer.pilot_kind() != PilotKind::Human
+            || issuer.ship_id() != self.ship
             || issuer.membership_id() != self.issuer_membership
             || issuer.membership_revision() != self.issuer_revision
             || issuer.policy_revision() != self.policy_revision
@@ -369,6 +373,11 @@ mod tests {
         let master = f.snapshot.select(f.master.user_id).unwrap();
         let crew = f.snapshot.select(f.crew.user_id).unwrap();
         assert!(HumanInvitation::issue(&f.snapshot, &crew, f.request, &f.secret).is_err());
+        let mut ai_master = f.master.clone();
+        ai_master.pilot_kind = PilotKind::AiAgent;
+        let ai_snapshot = ShipMemberships::validate(f.master.ship_id, 1, vec![ai_master]).unwrap();
+        let ai_ctx = ai_snapshot.select(f.master.user_id).unwrap();
+        assert!(HumanInvitation::issue(&ai_snapshot, &ai_ctx, f.request, &f.secret).is_err());
         for request in [
             InvitationRequest { id: f.request.membership, ..f.request },
             InvitationRequest { recipient: f.crew.user_id, ..f.request },

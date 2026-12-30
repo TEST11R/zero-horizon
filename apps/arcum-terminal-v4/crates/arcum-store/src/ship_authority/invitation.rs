@@ -7,9 +7,11 @@ use super::{
     access::{NativeRows, Row, Stored, typed_row},
     *,
 };
-use arcum_domain::ship_invitation::{
-    HumanInvitation, InvitationMetadata, InvitationRequest, InvitationState,
+use arcum_domain::{
+    automation::ShipEvent,
+    ship_invitation::{HumanInvitation, InvitationMetadata, InvitationRequest, InvitationState},
 };
+use serde_json::json;
 use serde::{Deserialize, Serialize};
 
 const INVITE_KIND: &str = "HUMAN_INVITE_V1";
@@ -106,6 +108,46 @@ fn make_intent(
     })
 }
 
+/// Append a bounded canonical Activity row in the same Commit as the durable
+/// immutable intent. Event payload is metadata only, never the scoped hash.
+fn append_activity(
+    reader: &ShipAuthorityReader,
+    snap: &Snapshot,
+    master: &ShipContext,
+    intent: &InvitationIntent,
+    updates: &mut Vec<(u64, u64, Row)>,
+    inserts: &mut Vec<Row>,
+) -> Result<(), StoreError> {
+    let (topic, summary) = match intent.action {
+        InvitationAction::Issued => ("pilot.invitation_issued", "Master issued a Human Pilot invitation"),
+        InvitationAction::Revoked => ("pilot.invitation_revoked", "Master revoked a Human Pilot invitation"),
+        InvitationAction::Redeemed => ("pilot.invitation_redeemed", "Human Pilot joined as Crew"),
+    };
+    let event = ShipEvent {
+        id: intent.request,
+        ship_id: intent.ship,
+        topic: topic.into(),
+        actor_pilot_id: intent.actor,
+        actor_kind: PilotKind::Human,
+        authorized_by_master_id: Some(intent.issuer),
+        summary: summary.into(),
+        payload_json: json!({
+            "invitation_id": intent.invitation,
+            "recipient_id": intent.recipient,
+            "membership_id": intent.membership,
+            "policy_revision": intent.committed_policy_revision,
+        }),
+        created_at: intent.recorded_at,
+    };
+    let (reuse, row) = super::automation::prepare_master_event(reader, snap, master, &event)?;
+    if let Some((address, revision)) = reuse {
+        updates.push((address, revision, row));
+    } else {
+        inserts.push(row);
+    }
+    Ok(())
+}
+
 impl ShipInvitationStore {
     pub fn open(
         registry: &RouteRegistry,
@@ -171,11 +213,10 @@ impl ShipInvitationStore {
             request.issued,
             scope.policy_revision,
         )?;
-        self.0.commit(
-            &snap,
-            vec![],
-            vec![invite_row(&record)?, intent_row(&intent)?],
-        )?;
+        let mut updates = Vec::new();
+        let mut inserts = vec![invite_row(&record)?, intent_row(&intent)?];
+        append_activity(&self.0.0, &snap, actor, &intent, &mut updates, &mut inserts)?;
+        self.0.commit(&snap, updates, inserts)?;
         Ok(metadata)
     }
 
@@ -213,11 +254,10 @@ impl ShipInvitationStore {
             now,
             scope.policy_revision,
         )?;
-        self.0.commit(
-            &snap,
-            vec![(current.row, current.version, invite_row(&record)?)],
-            vec![intent_row(&intent)?],
-        )?;
+        let mut updates = vec![(current.row, current.version, invite_row(&record)?)];
+        let mut inserts = vec![intent_row(&intent)?];
+        append_activity(&self.0.0, &snap, actor, &intent, &mut updates, &mut inserts)?;
+        self.0.commit(&snap, updates, inserts)?;
         Ok(metadata)
     }
 
@@ -250,12 +290,11 @@ impl ShipInvitationStore {
             now,
             next_policy,
         )?;
-        let new_scope = self.0.commit_human_admission(
-            &snap,
-            vec![(current.row, current.version, invite_row(&consumed)?)],
-            vec![intent_row(&intent)?],
-            member,
-        )?;
+        let mut updates = vec![(current.row, current.version, invite_row(&consumed)?)];
+        let mut inserts = vec![intent_row(&intent)?];
+        let master = snap.domain.select(metadata.issuer).map_err(|_| StoreError::Denied)?;
+        append_activity(&self.0.0, &snap, &master, &intent, &mut updates, &mut inserts)?;
+        let new_scope = self.0.commit_human_admission(&snap, updates, inserts, member)?;
         Ok(InvitationReceipt { new_scope, invitation: metadata, intent })
     }
 
@@ -266,21 +305,31 @@ impl ShipInvitationStore {
         actor: &ShipContext,
         request: Uuid,
     ) -> Result<Option<InvitationIntent>, StoreError> {
-        let scope = self.0.0.scope;
-        let snap = self.0.0.snapshot(scope)?;
+        let snap = self.0.0.snapshot(self.0.0.scope)?;
         snap.domain.require_master(actor).map_err(|_| StoreError::Denied)?;
+        let found = self.read_intent(&snap, request)?;
+        self.0.recheck(&snap)?;
+        Ok(found)
+    }
+
+    fn read_intent(
+        &self,
+        snap: &Snapshot,
+        request: Uuid,
+    ) -> Result<Option<InvitationIntent>, StoreError> {
+        let scope = self.0.0.scope;
         if request.is_nil() {
             return Err(StoreError::Denied);
         }
         let row = self.0.read::<InvitationIntent>(
-            &snap,
+            snap,
             &format!("@human-invite-intent/{request}"),
             &format!("@human-invite-intent/{}", scope.tenant),
             INTENT_KIND,
         )?;
         let found = if let Some((stored, rev, state)) = row {
             let intent = stored.value;
-            let invitation = self.read_invite(&snap, intent.invitation)?
+            let invitation = self.read_invite(snap, intent.invitation)?
                 .ok_or(StoreError::Decode)?.value.metadata();
             let action_consistent = match intent.action {
                 InvitationAction::Issued => intent.request == invitation.id
@@ -310,7 +359,51 @@ impl ShipInvitationStore {
         } else {
             None
         };
-        self.0.recheck(&snap)?;
         Ok(found)
+    }
+
+    /// Confirm the exact committed redemption from the newly provisioned
+    /// trusted scope. The old scope is not reactivated and a receipt is not
+    /// itself an authentication credential. No session cookie is issued here.
+    /// Trusted host composition must select the new route and reconcile all
+    /// other grants and mounts before admitting new requests.
+    pub fn confirm_handover(
+        &self,
+        current_master: &ShipContext,
+        receipt: &InvitationReceipt,
+    ) -> Result<ShipContext, StoreError> {
+        let scope = self.0.0.scope;
+        if scope != receipt.new_scope
+            || receipt.intent.action != InvitationAction::Redeemed
+            || receipt.invitation.state != InvitationState::Consumed
+            || receipt.invitation.policy_revision.checked_add(1) != Some(scope.policy_revision)
+        {
+            return Err(StoreError::Denied);
+        }
+        let snap = self.0.0.snapshot(scope)?;
+        snap.domain.require_master(current_master).map_err(|_| StoreError::Denied)?;
+        if current_master.pilot_kind() != PilotKind::Human
+            || self.read_intent(&snap, receipt.intent.request)? != Some(receipt.intent)
+        {
+            return Err(StoreError::Denied);
+        }
+        let stored = self.read_invite(&snap, receipt.invitation.id)?
+            .ok_or(StoreError::Denied)?;
+        if stored.value.metadata() != receipt.invitation
+            || receipt.intent.invitation != receipt.invitation.id
+        {
+            return Err(StoreError::Denied);
+        }
+        let member = snap.domain.select(receipt.invitation.recipient).map_err(|_| StoreError::Denied)?;
+        if member.membership_id() != receipt.invitation.membership
+            || member.membership_revision() != 1
+            || member.role() != ShipRole::Crew
+            || member.pilot_kind() != PilotKind::Human
+            || member.policy_revision() != scope.policy_revision
+        {
+            return Err(StoreError::Denied);
+        }
+        self.0.recheck(&snap)?;
+        Ok(member)
     }
 }

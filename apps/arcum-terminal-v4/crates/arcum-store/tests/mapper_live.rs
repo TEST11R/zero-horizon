@@ -2058,6 +2058,7 @@ fn native_human_invitation_cas_and_restart() {
     use arcum_store::{
         route_registry::RouteRegistry,
         ship_authority::{
+            automation::ShipAutomationStore,
             invitation::{InvitationAction, ShipInvitationStore},
             ShipAuthorityReader, FENCE_ID, MEMBERSHIP_COLUMNS, MEMBERSHIP_TABLE,
         },
@@ -2178,6 +2179,7 @@ fn native_human_invitation_cas_and_restart() {
     assert_ne!(left.is_ok(), right.is_ok());
     let receipt = left.or(right).unwrap();
     assert_eq!(receipt.new_scope.policy_revision, 2);
+    assert!(store.confirm_handover(&ctx, &receipt).is_err());
     assert!(reader.memberships(ra.scope).is_err());
     drop((reader, store, foreign_store));
     // Real engine death/restart; no replacement database.
@@ -2197,6 +2199,30 @@ fn native_human_invitation_cas_and_restart() {
     let store = ShipInvitationStore::open(&registry, receipt.new_scope, &a).unwrap();
     assert_eq!(store.inspect(&ctx, admission.id).unwrap().unwrap().state, InvitationState::Consumed);
     assert_eq!(store.reconcile(&ctx, receipt.intent.request).unwrap(), Some(receipt.intent));
+    assert_eq!(store.confirm_handover(&ctx, &receipt).unwrap(), pilot);
+    assert!(store.confirm_handover(&pilot, &receipt).is_err());
+    let mut forged = receipt;
+    forged.invitation.membership = Uuid::new_v4();
+    assert!(store.confirm_handover(&ctx, &forged).is_err());
+    let activity = ShipAutomationStore::open(&registry, receipt.new_scope, &a).unwrap();
+    let events = activity.list_events(&ctx, 100).unwrap();
+    for (id, topic) in [
+        (revoked.id, "pilot.invitation_issued"),
+        (revoke_request, "pilot.invitation_revoked"),
+        (admission.id, "pilot.invitation_issued"),
+        (receipt.intent.request, "pilot.invitation_redeemed"),
+    ] {
+        let matching: Vec<_> = events.iter().filter(|e| e.id == id).collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].topic, topic);
+        assert_eq!(matching[0].authorized_by_master_id, Some(master));
+        assert!(matching[0].payload_json.get("digest").is_none());
+        assert!(matching[0].payload_json.get("secret").is_none());
+    }
+    let visible = activity.list_events(&pilot, 100).unwrap();
+    assert!(visible.iter().any(|e| e.id == receipt.intent.request));
+    assert!(!visible.iter().any(|e| e.id == revoked.id));
+    drop(activity);
     assert_eq!(store.reconcile(&ctx, revoke_request).unwrap().unwrap().action, InvitationAction::Revoked);
     assert!(store.reconcile(&pilot, receipt.intent.request).is_err());
     assert!(store.redeem_authenticated(admission.id, Uuid::new_v4(), admission.recipient, &secret, 15).is_err());
