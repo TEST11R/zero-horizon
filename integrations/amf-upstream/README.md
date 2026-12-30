@@ -139,3 +139,31 @@ Evidence log SHA-256:
 - Native two-prompt test: 1f326401f84a4a250f71a187ce1eadc017758dcb4ea2a98635ab07a2db461746
 - Workload regression: 075b0bbbe844f1b1fe5090c58f81de7c424fd3ca6f3ce6273c670110511eade5
 - AMF regression: 6ea688c113f1c6ed5da7f08f5a34be6e0ce11f3ec1b0272f41a02651c0165f6d
+
+## Optional native Auth compiler profile
+
+The default/external-auth integration and ordinary installer retain their existing
+Rust compiler selections. The optional `native-auth`/`native-auth-rack` fixture
+includes canonical Arcum Auth at exact Git revision
+`3e6a50db93b90d0cf4be65fd185073a313152e52`. Its if-let match guards require
+stable **Rust and Cargo 1.95.0**; the package's default `rust-version = "1.88"`
+does not describe this conditional dependency. Rust 1.89 must not be made to
+compile that source by patching vendored files, changing checksums, or enabling
+unstable syntax.
+
+For native Auth qualification, use the existing `scripts/test-platform-native.sh`
+with `AMF_PLATFORM_NATIVE_AUTH=1`; the script now selects an already installed
+exact 1.95.0 toolchain before creating its disposable fixtures. It accepts an
+explicit absolute private bin directory via
+`AMF_PLATFORM_NATIVE_AUTH_TOOLCHAIN_DIR=/path/to/exact/toolchain/bin`, or resolves
+an already installed rustup 1.95.0 toolchain. It refuses missing/older/mixed
+versions and conflicting compiler overrides. It never installs or updates
+toolchains, modifies Rust defaults, contacts a network, or changes the lockfile.
+The selected Cargo/Rustc apply only to this fixture process and its children.
+Ordinary/external-auth staging remains unchanged.
+
+Synthetic preflight regression command:
+`python3 -IB scripts/test-native-auth-toolchain.py`.
+These tests do not launch Rust, download anything or qualify the native
+application. Actual native Auth compile/runtime evidence must still be recorded
+separately against the exact restored dependency bytes.
