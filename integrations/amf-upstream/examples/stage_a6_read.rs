@@ -38,6 +38,12 @@ fn checked<T>(result: Result<T, Error>, stage: &'static str, app: &str, table: u
     })
 }
 
+// One row disproves emptiness. Never exceed the enrolled per-request limit.
+fn empty_page_limit(records: u32) -> u8 {
+    assert!(records > 0);
+    1
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let line = info.location().map_or(0, |loc| loc.line());
@@ -92,7 +98,12 @@ fn main() {
                 let client = checked(Session::open(&path), "session", &app, slot);
                 let session = checked(client.bind(&table.name), "bind", &app, slot);
                 let stamp = checked(session.projection_snapshot(id()), "snapshot", &app, slot);
-                let page = checked(stamp.page(id(), &[0, 1], None, 8), "page", &app, slot);
+                let page = checked(
+                    stamp.page(id(), &[0, 1], None, empty_page_limit(ep.records)),
+                    "page",
+                    &app,
+                    slot,
+                );
                 assert!(page.generation == stamp.generation());
                 assert!(page.next_after.is_none() && page.rows.is_empty());
                 checked(stamp.verify_current(id()), "current", &app, slot);
@@ -110,4 +121,24 @@ fn main() {
         }
     }
     println!("{}", serde_json::to_string(&report).unwrap());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_page_limit;
+
+    #[test]
+    fn empty_probe_respects_small_and_large_enrollments() {
+        for records in [1, 4, 4096] {
+            let limit = empty_page_limit(records);
+            assert_eq!(limit, 1);
+            assert!(u32::from(limit) <= records);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_budget_is_not_evidence_of_emptiness() {
+        empty_page_limit(0);
+    }
 }
