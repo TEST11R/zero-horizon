@@ -54,6 +54,34 @@ ReadOnlyPaths="""
             with self.assertRaises(ValueError):
                 list(guard["references"](bad))
 
+    def test_dbus_reload_object_path(self):
+        reload_field = (
+            "{ path=/usr/bin/dbus-send ; argv[]=/usr/bin/dbus-send --print-reply --system "
+            "--type=method_call --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig ; "
+            "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+        )
+        fields = dict.fromkeys(guard["CORE"], "")
+        fields.update(Id="dbus.service", ActiveState="active", SubState="running", MainPID="123",
+                      ExecStart="{ path=/usr/bin/dbus-daemon ; argv[]=/usr/bin/dbus-daemon ; }",
+                      ExecReload=reload_field)
+        block = "\n".join(f"{k}={v}" for k, v in fields.items())
+        refs = list(guard["references"](block))
+        self.assertNotIn("/", refs)
+        self.assertIn("/usr/bin/dbus-send", refs)
+        guard["check"](["/var/tmp/disposable/target"], refs)
+        with self.assertRaises(ValueError):
+            guard["check"](["/usr/bin/dbus-send"], refs)
+        for old, new in (("dbus.service", "other.service"), ("ExecReload=", "ExecStop="),
+                         ("path=/usr/bin/dbus-send", "path=/other"),
+                         ("argv[]=/usr/bin/dbus-send", "argv[]=/other"),
+                         ("--system", "--session"), ("ReloadConfig", "OtherMethod"),
+                         ("--print-reply", "--print-reply --extra"),
+                         ("WorkingDirectory=", "WorkingDirectory=/"),
+                         ("ReadWritePaths=", "ReadWritePaths=/")):
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                guard["check"](["/var/tmp/disposable/target"],
+                               list(guard["references"](block.replace(old, new, 1))))
+
     def test_permanent_and_alias(self):
         with self.assertRaises(ValueError):
             guard["check"](["/var/lib/zero-ssdb/state"], guard["PERMANENT"])

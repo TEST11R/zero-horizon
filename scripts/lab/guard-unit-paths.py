@@ -25,6 +25,14 @@ STRUCTURED = {"EnvironmentFiles", "ExecStart", "ExecStartPre", "ExecStartPost",
 CORE = set(FIELDS) - STRUCTURED
 
 
+# Only this exact ERA reload uses "/" as the D-Bus object argument.
+DBUS_RELOAD = (
+    "{ path=/usr/bin/dbus-send ; argv[]=/usr/bin/dbus-send --print-reply --system "
+    "--type=method_call --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig ; "
+    "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+)
+
+
 def systemctl(*args):
     return subprocess.run(["/usr/bin/systemctl", "--system", "--no-pager", *args],
                           capture_output=True, text=True, check=True, timeout=20).stdout
@@ -72,6 +80,9 @@ def references(block):
         # Refuse ambiguous systemd escapes rather than inspect a truncated path.
         if "\\x" in value or "\\ " in value:
             raise ValueError
+        if props["Id"] == "dbus.service" and key == "ExecReload" and value == DBUS_RELOAD:
+            # Keep both executable references in the normal path scanner.
+            value = value.replace(" / ", " ", 1)
         for match in re.finditer(r"""(?:^|[\s=:"'@+!-])(/[^\s;}"':,]*)""", value):
             yield match.group(1)
 
