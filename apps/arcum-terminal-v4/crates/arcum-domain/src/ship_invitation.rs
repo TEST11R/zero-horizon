@@ -187,6 +187,21 @@ impl HumanInvitation {
         Ok(issuer)
     }
 
+    /// Metadata projection only. An invitation listed as pending must still
+    /// match the exact current issuer, recipient and unallocated membership.
+    pub fn pending_for_master(
+        &self,
+        snapshot: &ShipMemberships,
+        master: &ShipContext,
+        now: u64,
+    ) -> bool {
+        self.current_issuer(snapshot).is_ok_and(|issuer| &issuer == master)
+            && self.issued <= now
+            && now < self.expires
+            && snapshot.select(self.recipient).is_err()
+            && !snapshot.contains_membership_id(self.membership)
+    }
+
     /// Returns a proposed Human Crew membership and consumed record; the original
     /// is deliberately unchanged. Do not disclose a session before native CAS
     /// confirms the exact pending revision, issuer fence, and membership insert.
@@ -386,6 +401,27 @@ mod tests {
         ] {
             assert!(HumanInvitation::issue(&f.snapshot, &master, request, &f.secret).is_err());
         }
+    }
+
+    #[test]
+    fn pending_projection_excludes_stale_or_unusable_metadata() {
+        let f = Fixture::new();
+        let invite = f.issue();
+        let master = f.snapshot.select(f.master.user_id).unwrap();
+        assert!(invite.pending_for_master(&f.snapshot, &master, 15));
+        assert!(!invite.pending_for_master(&f.snapshot, &master, 20));
+        let (consumed, member) = f.accept(&invite).unwrap();
+        assert!(!consumed.pending_for_master(&f.snapshot, &master, 15));
+        let occupied = ShipMemberships::validate(
+            f.master.ship_id, 1, vec![f.master.clone(), member],
+        ).unwrap();
+        let master_occupied = occupied.select(f.master.user_id).unwrap();
+        assert!(!invite.pending_for_master(&occupied, &master_occupied, 15));
+        let mut changed = f.master.clone();
+        changed.revision = 2;
+        let stale = ShipMemberships::validate(f.master.ship_id, 1, vec![changed]).unwrap();
+        let current = stale.select(f.master.user_id).unwrap();
+        assert!(!invite.pending_for_master(&stale, &current, 15));
     }
 
     #[test]

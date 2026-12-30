@@ -2107,15 +2107,18 @@ fn native_human_invitation_cas_and_restart() {
     let foreign = Uuid::new_v4();
     let master = Uuid::new_v4();
     let crew = Uuid::new_v4();
+    let ai = Uuid::new_v4();
+    let revoked_human = Uuid::new_v4();
+    let revoked_ai = Uuid::new_v4();
     let other = Uuid::new_v4();
-    let seed = |connection: &Path, owner: Uuid, members: &[(Uuid, &str)]| {
+    let seed = |connection: &Path, owner: Uuid, members: &[(Uuid, &str, &str)]| {
         let s = Session::open(connection).unwrap().bind(MEMBERSHIP_TABLE).unwrap();
         let owner = owner.to_string();
-        for (i, (user, role)) in members.iter().enumerate() {
+        for (i, (user, role, state)) in members.iter().enumerate() {
             s.insert(*Uuid::new_v4().as_bytes(), i as u64 + 2, &[
                 ScalarRef::Text(&Uuid::new_v4().to_string()),
                 ScalarRef::Text(&owner), ScalarRef::Text(&user.to_string()),
-                ScalarRef::Text(role), ScalarRef::Text("ACTIVE"), ScalarRef::Integer(1),
+                ScalarRef::Text(role), ScalarRef::Text(state), ScalarRef::Integer(1),
             ]).unwrap();
         }
         s.insert(*Uuid::new_v4().as_bytes(), 1, &[
@@ -2124,8 +2127,12 @@ fn native_human_invitation_cas_and_restart() {
             ScalarRef::Text("FENCE"), ScalarRef::Text("ACTIVE"), ScalarRef::Integer(1),
         ]).unwrap();
     };
-    seed(&a, ship, &[(master, "MASTER"), (crew, "CREW")]);
-    seed(&b, foreign, &[(other, "MASTER")]);
+    seed(&a, ship, &[
+        (master, "MASTER", "ACTIVE"), (crew, "CREW", "ACTIVE"),
+        (ai, "CREW:AI", "ACTIVE"), (revoked_human, "CREW", "REVOKED"),
+        (revoked_ai, "CREW:AI", "REVOKED"),
+    ]);
+    seed(&b, foreign, &[(other, "MASTER", "ACTIVE")]);
     let ra = route(ship, &ea);
     let rb = route(foreign, &eb);
     let registry = RouteRegistry::validate(vec![ra, rb]).unwrap();
@@ -2152,7 +2159,14 @@ fn native_human_invitation_cas_and_restart() {
     assert!(runtime.pilot_directory(&crew_ctx, 11).is_err());
     assert!(runtime.pilot_directory(&foreign_ctx, 11).is_err());
     let view = runtime.pilot_directory(&ctx, 11).unwrap();
-    assert_eq!(view.pilots.len(), 2);
+    assert_eq!(view.pilots.len(), 3);
+    assert!(view.pilots.iter().any(|m| m.user_id == ai && m.pilot_kind == PilotKind::AiAgent && m.active));
+    assert_eq!(view.revoked_total, 2);
+    assert_eq!(view.revoked.len(), 2);
+    assert!(view.revoked.iter().any(|m| m.user_id == revoked_human && m.pilot_kind == PilotKind::Human && !m.active));
+    assert!(view.revoked.iter().any(|m| m.user_id == revoked_ai && m.pilot_kind == PilotKind::AiAgent && !m.active));
+    assert!(reader.memberships(ra.scope).unwrap().select(revoked_human).is_err());
+    assert!(reader.memberships(ra.scope).unwrap().select(revoked_ai).is_err());
     assert_eq!(view.pending.len(), 1);
     assert_eq!(view.pending[0].id, revoked.id);
     let json = serde_json::to_string(&view).unwrap();

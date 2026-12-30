@@ -96,15 +96,47 @@ function field(target,label,value){el(target).append(node('dt',label),node('dd',
 function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
 function clearInventory(){if(inventoryRequest){inventoryRequest.abort();inventoryRequest=null;}inventoryData=null;selectedType='all';el('resources').replaceChildren();el('relations').replaceChildren();el('types').replaceChildren();el('boxes').replaceChildren();el('server-total').textContent='—';clearWork();}
 // AI work, NOT RELEASE, not independently reviewed by a human specialist.
-let directoryShip=null,directoryRequest=0;
+function validDirectoryView(view,scope,master){
+ if(!view||view.ship!==scope.ship||view.policy_revision!==scope.policy_revision||
+    !Number.isSafeInteger(view.fence)||view.fence<=0||
+    !Array.isArray(view.pilots)||view.pilots.length>256||
+    !Array.isArray(view.revoked)||view.revoked.length>256||
+    !Number.isSafeInteger(view.revoked_total)||view.revoked_total<view.revoked.length||
+    view.revoked.length!==Math.min(256,view.revoked_total)||
+    !Array.isArray(view.pending)||view.pending.length>128)return false;
+ const ids=new Set(),activeUsers=new Set(),invites=new Set();
+ const membership=(p,active)=>{
+  if(!p||!uuid(p.id)||!uuid(p.user_id)||p.ship_id!==scope.ship||p.active!==active||
+     !['Master','Crew'].includes(p.role)||!['Human','AiAgent'].includes(p.pilot_kind)||
+     !Number.isSafeInteger(p.revision)||p.revision<=0||ids.has(p.id)||
+     (active&&activeUsers.has(p.user_id)))return false;
+  ids.add(p.id);
+  if(active)activeUsers.add(p.user_id);
+  return true;
+ };
+ if(!view.pilots.every(p=>membership(p,true))||!view.revoked.every(p=>membership(p,false)))return false;
+ const masters=view.pilots.filter(p=>p.role==='Master');
+ if(masters.length!==1||masters[0].user_id!==master||masters[0].pilot_kind!=='Human')return false;
+ return view.pending.every(m=>{
+  if(!m||!uuid(m.id)||!uuid(m.recipient)||!uuid(m.membership)||
+     m.ship!==scope.ship||m.issuer!==master||m.policy_revision!==scope.policy_revision||
+     m.state!=='Pending'||m.revision!==1||invites.has(m.id)||ids.has(m.membership)||
+     activeUsers.has(m.recipient)||!Number.isSafeInteger(m.issued)||m.issued<=0||
+     !Number.isSafeInteger(m.expires)||m.expires<=m.issued||m.expires-m.issued>86400||
+     Object.hasOwn(m,'digest')||Object.hasOwn(m,'secret'))return false;
+  invites.add(m.id);
+  return true;
+ });
+}
+let directoryShip=null,directoryMaster=null,directoryRequest=0;
 function resetDirectory(){
  ++directoryRequest;
  el('directory-results').replaceChildren();
  el('pilot-directory').hidden=page!=='bridge'||!directoryShip;
 }
 el('directory-refresh').onclick=async()=>{
- const scope=directoryShip;
- if(!scope||page!=='bridge')return;
+ const scope=directoryShip,master=directoryMaster;
+ if(!scope||!master||page!=='bridge')return;
  const seq=++directoryRequest,out=el('directory-results');
  out.textContent='Reading current membership…';
  try{
@@ -115,11 +147,18 @@ el('directory-refresh').onclick=async()=>{
   if(!response.ok)throw Error();
   const view=await response.json();
   if(seq!==directoryRequest)return;
-  if(view.ship!==scope.ship||view.policy_revision!==scope.policy_revision||
-     !Array.isArray(view.pilots)||!Array.isArray(view.pending))throw Error();
+  if(!validDirectoryView(view,scope,master))throw Error();
   out.replaceChildren(node('h3','Active Pilots'));
   for(const p of view.pilots){
    out.append(node('p',p.user_id+' · '+p.role+' · '+(p.pilot_kind==='AiAgent'?'AI':'Human')));
+  }
+  out.append(node('h3','Revoked memberships'));
+  if(!view.revoked_total)out.append(node('p','No revoked memberships.'));
+  else{
+   out.append(node('p','Showing '+view.revoked.length+' of '+view.revoked_total+' revoked membership records.'));
+   for(const p of view.revoked){
+    out.append(node('p',p.user_id+' · former rank '+p.role+' · '+(p.pilot_kind==='AiAgent'?'AI':'Human')+' · Revoked'));
+   }
   }
   out.append(node('h3','Pending Human invitations'));
   if(!view.pending.length)out.append(node('p','No pending invitations.'));
@@ -130,7 +169,7 @@ el('directory-refresh').onclick=async()=>{
   if(seq===directoryRequest)out.textContent='Directory unavailable. Refresh the Ship and try again.';
  }
 };
-function clear(){directoryShip=null;resetDirectory();resetBulkEnrollment(true);el('phase8-enroll-open').hidden=true;resetBindings.pilot=null;resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
+function clear(){directoryShip=null;directoryMaster=null;resetDirectory();resetBulkEnrollment(true);el('phase8-enroll-open').hidden=true;resetBindings.pilot=null;resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
 function status(text,error=false){el('status').textContent=text;el('status').className=error?'error':'';}
 function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
 function isServer(r){return r.resource_type.id==='server';}
@@ -205,7 +244,7 @@ async function refreshJobs(announce=false){
 function showOrders(v){el('orders').replaceChildren();for(const o of v.orders){const tr=node('tr');const currency=String.fromCharCode(...o.currency);for(const t of [o.id,o.term,o.amount_minor+' '+currency,date(o.starts),date(o.ends),o.state,o.budget_held?'Held':'Not held'])tr.append(node('td',t));el('orders').append(tr);}el('orders-state').textContent=v.orders.length?v.orders.length+' own acquisitions':'No own acquisitions recorded.';}
 async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;resetBindings.pilot=s.pilot_id;el('enroll-open').hidden=s.role!=='Master';updateBulkEnrollment();el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
  if(s.role==='Master'&&s.pilot_kind==='Human'&&Number.isSafeInteger(s.policy_revision)){
-  directoryShip={ship:s.ship,policy_revision:s.policy_revision};resetDirectory();
+  directoryShip={ship:s.ship,policy_revision:s.policy_revision};directoryMaster=s.pilot_id;resetDirectory();
  }
  if(!Array.isArray(s.grants)||!Number.isSafeInteger(s.fence)||s.fence<=0)throw Error('Invalid Ship authority view');const available=s.grants.filter(x=>x.capability==='InventoryRead'&&uuid(x.id));for(const a of available){const o=node('option',grantTitle(a));o.value=a.id;el('grant').append(o);}el('grant').disabled=!available.length;status('Ship loaded');await inventory();if(seq!==gen)return;
  await refreshJobs();
@@ -814,8 +853,17 @@ el('radio-blob-form')?.addEventListener('submit',async e=>{
    return [when(x.created_at),name(x.source_server_id)+':'+x.source_path,name(x.dest_server_id)+':'+x.dest_path,modeName(x.executor_mode),x.status,x.bytes_transferred,x.note,action];
   }),8,'No server transfers yet.');
  }
+ function validActivityView(e,a,ship){
+  return !!e&&!!a&&e.ship===ship&&a.ship===ship&&Array.isArray(e.events)&&Array.isArray(a.approvals)&&
+   e.events.every(v=>v&&v.ship_id===ship&&['Human','AiAgent'].includes(v.actor_kind))&&
+   a.approvals.every(v=>v&&v.ship_id===ship);
+ }
  async function loadActivity(){
+  const currentShip=shipId;
+  el('p6-events').replaceChildren();el('p6-approval-history').replaceChildren();
   const [e,a]=await Promise.all([api('/v4/events'),api('/v4/approvals')]);
+  if(shipId!==currentShip||document.body.dataset.page!=='activity')return;
+  if(!validActivityView(e,a,currentShip))throw Error('Invalid Activity scope');
   rows('p6-events',e.events.map(x=>[when(x.created_at),x.topic,x.summary,short(x.actor_pilot_id)+' ('+x.actor_kind+')',short(x.authorized_by_master_id)]),5,'No Ship events yet.');
   rows('p6-approval-history',a.approvals.map(x=>[when(x.created_at),x.action_kind,x.target_summary,short(x.acted_by_pilot_id||x.requested_by_pilot_id),x.status,short(x.decided_by_master_id),x.decision_note]),7,'No approval history yet.');
  }

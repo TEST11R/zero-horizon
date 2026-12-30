@@ -498,6 +498,9 @@ pub struct PilotDirectory {
     pub policy_revision: u64,
     pub fence: u64,
     pub pilots: Vec<ShipMembership>,
+    /// Bounded metadata-only history. This list never authorizes a member.
+    pub revoked: Vec<ShipMembership>,
+    pub revoked_total: usize,
     pub pending: Vec<InvitationMetadata>,
 }
 
@@ -529,12 +532,7 @@ impl super::runtime_registry::ShipRuntimeRegistry {
             {
                 return Err(StoreError::Decode);
             }
-            if m.state == InvitationState::Pending
-                && m.policy_revision == scope.policy_revision
-                && m.issuer == master.user_id()
-                && m.issued <= now
-                && now < m.expires
-            {
+            if row.value.pending_for_master(&snap.domain, master, now) {
                 if pending.len() == 128 {
                     return Err(StoreError::Limit);
                 }
@@ -542,15 +540,23 @@ impl super::runtime_registry::ShipRuntimeRegistry {
             }
         }
         let mut pilots = Vec::new();
+        let mut revoked = Vec::new();
         for row in &snap.members {
             if row.member.active {
                 if pilots.len() == 256 {
                     return Err(StoreError::Limit);
                 }
                 pilots.push(row.member.clone());
+            } else {
+                // Keep only the first 256 by stable membership ID. The total
+                // is explicit; no synthetic pagination or recency claim.
+                revoked.push(&row.member);
             }
         }
         pilots.sort_by_key(|m| m.id);
+        let revoked_total = revoked.len();
+        revoked.sort_by_key(|m| m.id);
+        let revoked = revoked.into_iter().take(256).cloned().collect();
         pending.sort_by_key(|m| m.id);
         self.rows().recheck(&snap)?;
         Ok(PilotDirectory {
@@ -558,6 +564,8 @@ impl super::runtime_registry::ShipRuntimeRegistry {
             policy_revision: scope.policy_revision,
             fence: snap.fence_version,
             pilots,
+            revoked,
+            revoked_total,
             pending,
         })
     }
