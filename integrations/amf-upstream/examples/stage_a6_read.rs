@@ -44,6 +44,16 @@ fn empty_page_limit(records: u32) -> u8 {
     1
 }
 
+// Historical default policy allows five wakes in 60 s. Snapshot, page
+// and final stamp each consume one. Only zero has an explicit 8192 budget.
+fn wait_before_table(name: &str, index: usize) -> std::time::Duration {
+    if name != "zero" && index != 0 {
+        std::time::Duration::from_secs(61)
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         let line = info.location().map_or(0, |loc| loc.line());
@@ -87,6 +97,9 @@ fn main() {
             for part in [ep.building, ep.reception, ep.floor, ep.flat, ep.principal] {
                 identity.update(part);
             }
+            if name != "zero" {
+                assert_eq!(ep.tables.len(), 2);
+            }
             let mut tables = Vec::new();
             for (index, table) in ep.tables.iter().enumerate() {
                 let slot = index + 1;
@@ -95,6 +108,7 @@ fn main() {
                 if !restored {
                     assert!(prior.read == table.read && prior.write == table.write);
                 }
+                std::thread::sleep(wait_before_table(name, index));
                 let client = checked(Session::open(&path), "session", &app, slot);
                 let session = checked(client.bind(&table.name), "bind", &app, slot);
                 let stamp = checked(session.projection_snapshot(id()), "snapshot", &app, slot);
@@ -125,7 +139,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::empty_page_limit;
+    use super::{empty_page_limit, wait_before_table};
+
+    #[test]
+    fn default_apps_wait_a_full_window_before_another_three_wakes() {
+        for name in ["notes", "sellxbuy"] {
+            assert!(wait_before_table(name, 0).is_zero());
+            assert!(wait_before_table(name, 1).as_millis() > 60_000);
+        }
+        assert!(wait_before_table("zero", 8).is_zero());
+    }
 
     #[test]
     fn empty_probe_respects_small_and_large_enrollments() {

@@ -60,7 +60,7 @@ def diagnostic(data):
 def probe_read(root, probe, lifetime):
     out = bytearray()
     err = bytearray()
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 90 + 4 * 61  # four paced two-table descriptors
     try:
         with selectors.DefaultSelector() as poll, subprocess.Popen(
                 [str(probe)], cwd=root, env={}, stdout=subprocess.PIPE,
@@ -145,6 +145,9 @@ def run(directory, expected, probe_sha):
     reports = []
     try:
         for lifetime in (1, 2):
+            # Do not assume restart clears the last principal’s wake window.
+            if lifetime == 2:
+                time.sleep(61)
             lab.start([*APPS, *("copy" + a for a in APPS)])
             report = probe_read(root, probe, lifetime)
             lab.stop()
