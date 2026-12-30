@@ -273,6 +273,90 @@ fn bound_record(
     }
     Ok((binding, record))
 }
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// Application contribution to the canonical ProviderRequest payload only.
+// No HTTP receipt decoder, grant constructor, secret bytes or dispatch method.
+#[derive(Clone, Copy)]
+enum VaultAction {
+    Test,
+    Invoke,
+}
+
+#[derive(PartialEq, Eq)]
+struct VaultIntent([u8; 32]);
+
+impl VaultIntent {
+    fn bind(
+        action: VaultAction,
+        pilot: Uuid,
+        binding: &GatewayProviderBinding,
+        record: &ConnectorRecord,
+        params: &Value,
+        at: u64,
+    ) -> Result<Self, AmfUpstreamError> {
+        use sha2::{Digest, Sha256};
+
+        let credential = record.secret_ref_id.ok_or(AmfUpstreamError::Denied)?;
+        let operation = params["operation"].as_str().ok_or(AmfUpstreamError::Denied)?;
+        let expiry = params["expires"].as_u64().ok_or(AmfUpstreamError::Denied)?;
+        if [binding.ship, pilot, binding.id, credential].iter().any(Uuid::is_nil)
+            || !binding.enabled
+            || binding.revision == 0
+            || !binding.kind.requires_secret()
+            || binding.id != record.id
+            || binding.ship != record.ship_id
+            || record.enabled
+            || record.provider != binding.kind.provider()
+            || record.endpoint_url.is_empty()
+            || record.endpoint_url.len() > 2048
+            || expiry <= at
+            || expiry.checked_mul(1000).is_none()
+            || operation.is_empty()
+            || operation.len() > 256
+            || (matches!(action, VaultAction::Test)
+                && !matches!(operation, "health" | "provider.health"))
+        {
+            return Err(AmfUpstreamError::Denied);
+        }
+        // Bound serialization even if a caller supplies oversized nested params.
+        // The validated catalogue pins and operation are included verbatim.
+        let mut buf = vec![0u8; 65_536];
+        let mut writer = std::io::Cursor::new(buf.as_mut_slice());
+        serde_json::to_writer(&mut writer, params).map_err(|_| AmfUpstreamError::InvalidRequest)?;
+        let len = writer.position() as usize;
+        let mut hash = Sha256::new();
+        hash.update(b"zero-horizon/gateway/v1/vault-intent");
+        hash.update([match action {
+            VaultAction::Test => 1u8,
+            VaultAction::Invoke => 2,
+        }]);
+        for id in [binding.ship, pilot, binding.id, credential] {
+            hash.update(id.as_bytes());
+        }
+        hash.update(binding.revision.to_be_bytes());
+        for part in [
+            binding.kind.canonical_provider().as_bytes(),
+            record.endpoint_url.as_bytes(),
+            &buf[..len],
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        Ok(Self(hash.finalize().into()))
+    }
+
+    // ssdb-grid cbcd25f0 reconcile_vault_provider_pending returns Blocked.
+    // Only the authority can bind the actual credential version, policy,
+    // placement, independently witnessed nonce and isolated DROID closure.
+    // Never accept a pending digest (even an exact match) as consumption.
+    fn refusal(&self, pending: Option<&Self>) -> AmfUpstreamError {
+        match pending {
+            Some(other) if other != self => AmfUpstreamError::Denied,
+            _ => AmfUpstreamError::Unavailable,
+        }
+    }
+}
+
 pub(super) async fn invoke(
     State(s): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
@@ -294,8 +378,14 @@ pub(super) async fn invoke(
             return Err(StatusCode::FORBIDDEN);
         }
         // Avoid spending a Pilot approval on a call this transport cannot make.
-        if let Err(e) = generic_provider_route(binding.kind) {
-            return Ok(error(e));
+        if binding.kind.requires_secret() {
+            let intent = VaultIntent::bind(
+                VaultAction::Invoke, ctx.user_id(), &binding, &record, &q.params, n,
+            );
+            return Ok(error(match intent {
+                Ok(request) => request.refusal(None),
+                Err(e) => e,
+            }));
         }
         let payload = json!({"provider_id":q.provider_id,"params":q.params});
         match automation::gate_ai(
@@ -421,6 +511,15 @@ pub(super) async fn test_provider(
             || !matching_service(&canonical, &binding, &probe, n)
         {
             return Err(StatusCode::FORBIDDEN);
+        }
+        if binding.kind.requires_secret() {
+            let intent = VaultIntent::bind(
+                VaultAction::Test, ctx.user_id(), &binding, &record, &probe, n,
+            );
+            return Ok(error(match intent {
+                Ok(request) => request.refusal(None),
+                Err(e) => e,
+            }));
         }
         let deadline = probe["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
         let result = fenced_provider_call(
@@ -560,6 +659,67 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn vault_intent_never_promotes_matching_or_crossed_pending_use() {
+        let b = GatewayProviderBinding {
+            id: Uuid::new_v4(),
+            ship: Uuid::new_v4(),
+            kind: GatewayProviderKind::OpenAi,
+            enabled: true,
+            revision: 1,
+        };
+        let r = ConnectorRecord {
+            id: b.id,
+            ship_id: b.ship,
+            name: "lab".into(),
+            source: ConnectorSource::Custom,
+            provider: "openai".into(),
+            transport: ConnectorTransport::OpenAiCompatible,
+            endpoint_url: "https://api.openai.com/v1".into(),
+            secret_ref_id: Some(Uuid::new_v4()),
+            enabled: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let pilot = Uuid::new_v4();
+        let p = json!({"operation":"health","expires":90,"revision":7,"digest":"ab".repeat(32)});
+        let bind = |action, user, record: &ConnectorRecord, params: &Value| {
+            VaultIntent::bind(action, user, &b, record, params, 50)
+        };
+        let original = bind(VaultAction::Test, pilot, &r, &p).unwrap();
+        assert_eq!(original.refusal(None), AmfUpstreamError::Unavailable);
+        assert_eq!(original.refusal(Some(&original)), AmfUpstreamError::Unavailable);
+        let mut rotated = r.clone();
+        rotated.secret_ref_id = Some(Uuid::new_v4());
+        let mut redirected = r.clone();
+        redirected.endpoint_url.push_str("/other");
+        let mut changed = p.clone();
+        changed["revision"] = json!(8);
+        for other in [
+            bind(VaultAction::Invoke, pilot, &r, &p),
+            bind(VaultAction::Test, Uuid::new_v4(), &r, &p),
+            bind(VaultAction::Test, pilot, &rotated, &p),
+            bind(VaultAction::Test, pilot, &redirected, &p),
+            bind(VaultAction::Test, pilot, &r, &changed),
+        ] {
+            assert_eq!(original.refusal(Some(&other.unwrap())), AmfUpstreamError::Denied);
+        }
+        let mut crossed = r.clone();
+        crossed.ship_id = Uuid::new_v4();
+        assert!(bind(VaultAction::Test, pilot, &crossed, &p).is_err());
+        crossed.ship_id = b.ship;
+        crossed.secret_ref_id = None;
+        assert!(bind(VaultAction::Test, pilot, &crossed, &p).is_err());
+        assert!(VaultIntent::bind(VaultAction::Test, pilot, &b, &r, &p, 90).is_err());
+        changed["operation"] = json!("ai.infer");
+        assert!(bind(VaultAction::Test, pilot, &r, &changed).is_err());
+        changed["payload"] = json!("x".repeat(65_536));
+        assert!(matches!(
+            bind(VaultAction::Invoke, pilot, &r, &changed),
+            Err(AmfUpstreamError::InvalidRequest)
+        ));
     }
 
     #[test]
