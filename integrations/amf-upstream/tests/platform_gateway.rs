@@ -700,6 +700,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         Some("operation") => "operation",
         Some("effect-only") => "effect-only",
         Some("membership") => "membership",
+        Some("budget-logout") => "budget-logout",
         _ => panic!("invalid fixture phase"),
     };
     assert!(
@@ -714,9 +715,20 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         phase != "effect-only" || (native_auth && r2d2_mode),
         "effect-only is the independent persistent R2D2 fixture"
     );
+    if phase == "budget-logout" {
+        assert!(native_auth && !r2d2_mode && std::env::var("AMF_PLATFORM_AUTH_RACK").as_deref() == Ok("1"));
+        #[cfg(feature = "native-auth")]
+        {
+            let fixture = native.as_ref().expect("actual native Auth fixture");
+            fixture.exhaust_member_wake_budget();
+            fixture.logout_after_budget_exhausted();
+            assert!(gateway_call(&socket, &session_pin, "amf/status", json!({}), session_expiry).is_err());
+            assert_eq!(effect_count(), 0);
+        }
+    }
     let mut expected_count = 0;
     for (i, signed) in manifests.iter().enumerate() {
-        if phase == "membership" {
+        if matches!(phase, "membership" | "budget-logout") {
             continue;
         }
         let m = &signed.manifest;
@@ -936,7 +948,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     }
     assert_eq!(
         expected_count,
-        if phase == "membership" {
+        if matches!(phase, "membership" | "budget-logout") {
             0
         } else if selected_family.is_some() {
             1
@@ -947,7 +959,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     println!("PLATFORM-SIGNED-CANONICAL-NATIVE-PASS phase={phase} effects={expected_count}");
 }
 
-struct ExactLocalPolicy(CanonicalInvocationScope);
+struct ExactLocalPolicy(CanonicalInvocationScope, Arc<AtomicUsize>);
 impl AmfEffectBoundary for ExactLocalPolicy {
     fn authorize_effect(
         &self,
@@ -956,6 +968,7 @@ impl AmfEffectBoundary for ExactLocalPolicy {
         e: AmfEffect,
         at: u64,
     ) -> Result<(), AmfEffectDenial> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         if *scope == self.0
             && pin.tenant == TENANT
             && pin.app_router == ROUTER
@@ -1122,7 +1135,15 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     } else {
         None
     };
+    let cpu_budget_gap = std::env::var("AMF_PLATFORM_CPU_BUDGET_GAP").as_deref() == Ok("1");
     let native_auth = std::env::var("AMF_PLATFORM_NATIVE_AUTH").ok().as_deref() == Some("1");
+    if cpu_budget_gap {
+        assert!(native_auth);
+        assert_eq!(std::env::var("AMF_PLATFORM_AUTH_RACK").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("AMF_PLATFORM_ASYNC").as_deref(), Ok("1"));
+        #[cfg(feature = "r2d2-provider")]
+        panic!("CPU budget gap excludes R2D2");
+    }
     #[cfg(not(feature = "native-auth"))]
     assert!(!native_auth);
     #[cfg(feature = "r2d2-provider")]
@@ -1179,6 +1200,7 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     fs::create_dir(&copied_model_dir).unwrap();
     let copied_model = copied_model_dir.join(original_model.file_name().unwrap());
     fs::copy(&original_model, &copied_model).unwrap();
+    let effect_policy_entries = Arc::new(AtomicUsize::new(0));
     let host = LocalHost {
         model: LocalCpu::open(
             std::env::var("LLM_LAB_BIN").unwrap(),
@@ -1197,7 +1219,7 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             policy_generation: 7,
             task_attempt: 1,
         },
-        policy: Arc::new(ExactLocalPolicy(scope.clone())),
+        policy: Arc::new(ExactLocalPolicy(scope.clone(), effect_policy_entries.clone())),
     };
     #[cfg(feature = "r2d2-provider")]
     let mut metric_control = None;
@@ -1514,6 +1536,49 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     }
     let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload,"nonce":scope.nonce,"revision":7,"digest":status["digest"],"expires":expires});
     let asynchronous = std::env::var("AMF_PLATFORM_ASYNC").ok().as_deref() == Some("1");
+    #[cfg(feature = "native-auth")]
+    if cpu_budget_gap {
+        let fixture = native.as_ref().expect("actual canonical native Auth");
+        assert_eq!(effect_policy_entries.load(Ordering::SeqCst), 0);
+        fixture.exhaust_member_wake_budget();
+        // The request and session must still be current; a stale request is
+        // not evidence of the required budget refusal.
+        assert!(now() < expires && expires < session_expiry);
+        assert!(now() < status["expires"].as_u64().unwrap());
+        assert_eq!(
+            gateway_call(&socket, &session_pin, "amf/submit", req.clone(), session_expiry)
+                .unwrap()["state"], "pending"
+        );
+        let withheld = loop {
+            assert!(now() < expires, "exact CPU attempt expired before readback");
+            match gateway_call(&socket, &session_pin, "amf/result", req.clone(), session_expiry) {
+                Ok(v) if v["state"] == "pending" => std::thread::sleep(Duration::from_millis(100)),
+                Ok(v) => break v,
+                Err(e) => panic!("owned CPU gap readback refused: {e:?}"),
+            }
+        };
+        assert_eq!(withheld["state"], "outcome_withheld");
+        assert!(withheld.get("result").is_none());
+        // The existing provider boundary cannot spawn without this independent
+        // policy check. Prove the exhausted identity never reached it.
+        assert_eq!(effect_policy_entries.load(Ordering::SeqCst), 0);
+        assert_eq!(owner_control(None).unwrap()["diagnostics"]["local_llm"]["state"], "stopped");
+        use zh_platform::durable::{DurableStore, FileDurableStore};
+        let store = FileDurableStore::open(root.join("platform/durable")).unwrap();
+        let snapshot = store.get("runtime.snapshot").unwrap().unwrap();
+        let snapshot: Value = serde_json::from_slice(&snapshot.payload).unwrap();
+        let records = snapshot["owned_amf"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["state"], "OutcomeWithheld");
+        assert!(matches!(
+            gateway_call(&socket, &session_pin, "amf/submit", req, session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        assert_eq!(effect_policy_entries.load(Ordering::SeqCst), 0);
+        println!("E5-NATIVE-CPU-EXHAUSTED-WITHHELD-PASS no effect-policy entry, no result, replay denied");
+        drop(startup);
+        return;
+    }
     let result = if asynchronous {
         let poll = |session: &[u8; 32], request: Value| {
             loop {

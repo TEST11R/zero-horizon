@@ -92,6 +92,30 @@ case "${AMF_PLATFORM_AUTH_RACK:-0}" in
        case "${AMF_PLATFORM_TEST_CASE:-mixed}" in mixed|local_cpu) ;; *) exit 2 ;; esac ;;
     *) echo "invalid persistent Auth fixture selector" >&2; exit 2 ;;
 esac
+# E5 cases are independent, fresh native Auth RACK fixtures. They
+# deliberately exhaust the unchanged logical Auth budget; never run them
+# with a browser, external network provider, metric, or a mixed CPU effect.
+case "${AMF_PLATFORM_CPU_BUDGET_GAP:-0}" in
+    0) ;;
+    1) [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = local_cpu ] &&
+       [ "${AMF_PLATFORM_ASYNC:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_R2D2:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] || exit 2 ;;
+    *) echo "invalid CPU budget gap selector" >&2; exit 2 ;;
+esac
+if [ "${AMF_PLATFORM_TEST_PHASE:-full}" = budget-logout ]; then
+    [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] &&
+    [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+    [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] &&
+    [ "${AMF_PLATFORM_TEST_FAMILY:-all}" = ai ] &&
+    [ "${AMF_PLATFORM_CPU_BUDGET_GAP:-0}" = 0 ] &&
+    [ "${AMF_PLATFORM_R2D2:-0}" = 0 ] &&
+    [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 0 ] &&
+    [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] || exit 2
+fi
 case "${AMF_PLATFORM_TEST_PROFILE:-debug}" in
     debug) set -- ;;
     release) set -- --release ;;
