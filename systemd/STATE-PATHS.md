@@ -7,11 +7,12 @@ coordinated unit change. This source copy does not install or restart anything.
 
 * /var/lib/zero-ssdb/bin/ssdb is the permanent executable. Its SHA-256 must be
   a6022f6aa1dec2b64c8fa2ba5ff75d61dceccf89d420fc0408cd5c33aded9ef4.
-* /var/lib/zero-ssdb/state is the working directory. Keep deploy/ (engine,
-  registry, ledger, application custody and sockets) and enrolled/ (private
-  descriptors) together. Never place either in a Cargo target or build tree.
-  Preserve the two authorized builders' writable access and the engine's
-  private custody requirements. Do not make secret files broadly readable.
+* Intended WorkingDirectory=/var/lib/zero-ssdb and
+  ReadWritePaths=/var/lib/zero-ssdb/state/store/ssdb. Deployment is
+  /var/lib/zero-ssdb/state/store/ssdb/deploy and private enrollment is
+  /var/lib/zero-ssdb/state/store/ssdb/enrolled. Preserve the scoped zbuild
+  ACL on home, bin and state. The nested store stays 0700 sentinelx.
+  This layout does not attest a service restart.
 * /var/lib/zero-horizon holds separate panel and Terminal data. Preserve it,
   /var/backups, the original executable copies, candidates and evidence.
 * The old production-state/ssdb under the deleted target was lost on
@@ -63,3 +64,41 @@ synthetic evidence.
    on the isolated engine before and after restart. Preserve original backup
    bytes and verify their hashes again. A successful reconnect alone is
    insufficient. Never run the synthetic seed probe against live state.
+
+## Stage A6 isolated verification
+
+The historical backup CLI reads the current Rack generation and exports one
+application at a time. It provides no coordinated three-application online
+snapshot guarantee. Require independently confirmed quiescence throughout
+capture and a consistent confidential copy of deploy and enrolled. Prefer the
+pre-serve capture. Never point this fixture at the installed tree. Keep the
+original enrollment and frozen deployment under separate backup custody.
+
+From the frozen deployment root, under pipefail, independently retain the
+first field of `find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum`.
+This pins relative names and file bytes. Require a complete verified copy,
+no links, mounts, sockets or concurrent writers. This pin alone cannot
+establish origin or quiescence.
+
+    python3 -IB scripts/lab/test-stage-a6.py
+    cargo build --locked --offline --release --manifest-path integrations/amf-upstream/Cargo.toml --example stage_a6_read
+
+As the original enrollment UID/GID prepare a fresh private 0700 short path
+/var/tmp/a6-XXXXXX containing ONLY frozen/ (a disposable exact deployment
+copy), ssdb and probe (private executable copies of the approved historical
+engine and stage_a6_read). Independently verify and retain both binary hashes.
+Allow disk for a working clone and three new native exports. Run from source:
+
+    python3 -IB scripts/lab/verify-stage-a6.py "$FIXTURE" "$DEPLOYMENT_SHA256" "$PROBE_SHA256"
+
+Only the new db clone is served, over its own Unix sockets. Reconnect publishes
+clone-local descriptors before the first read. Original frozen descriptors
+are parsed only for identity comparison. The engine preserves flat identity
+and issues distinct principals at epoch 2. The verifier requires exact table
+IDs, generations and revisions, empty authenticated projections with no
+continuation and SHA-256 of canonical JSON [] across two starts. Include
+the engine's default records table in each app. This checks fresh empty
+state only. Persist verified.json and native exports confidentially alongside
+the matching original backup and verify their checksum list before cleanup.
+Never promote the modified clone or its descriptors. On refusal quarantine
+the fixture and investigate before any further action.
