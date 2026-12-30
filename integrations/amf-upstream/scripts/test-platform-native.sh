@@ -109,6 +109,7 @@ esac
 if [ "${AMF_PLATFORM_TEST_PHASE:-full}" = budget-logout ]; then
     [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] &&
     [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+    [ "${AMF_PLATFORM_OWNER_TRUST:-0}" = 1 ] &&
     [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] &&
     [ "${AMF_PLATFORM_TEST_FAMILY:-all}" = ai ] &&
     [ "${AMF_PLATFORM_CPU_BUDGET_GAP:-0}" = 0 ] &&
