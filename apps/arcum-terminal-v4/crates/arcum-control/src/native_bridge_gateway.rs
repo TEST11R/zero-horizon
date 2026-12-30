@@ -276,7 +276,7 @@ fn bound_record(
 // AI work, NOT RELEASE, not independently reviewed by a human specialist.
 // Application contribution to the canonical ProviderRequest payload only.
 // No HTTP receipt decoder, grant constructor, secret bytes or dispatch method.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VaultAction {
     Test,
     Invoke,
@@ -357,6 +357,84 @@ impl VaultIntent {
     }
 }
 
+// Private projection of the existing AMF Request. No payload, URL, bearer,
+// Debug or wire decoder. Only the platform may resolve the Rack and version.
+// No canonical provider-use destination or supervised DROID effect exists yet.
+#[derive(PartialEq, Eq)]
+struct VaultEnvelope {
+    action: VaultAction,
+    ship: Uuid,
+    pilot: Uuid,
+    provider: Uuid,
+    credential: Uuid,
+    binding_revision: u64,
+    service: String,
+    operation: String,
+    revision: u64,
+    digest: String,
+    nonce: [u8; 16],
+    expires: u64,
+    intent: VaultIntent,
+}
+
+impl VaultEnvelope {
+    fn validate(
+        action: VaultAction,
+        principal: (Uuid, Uuid, u64),
+        binding: &GatewayProviderBinding,
+        record: &ConnectorRecord,
+        catalogue: &Value,
+        params: &Value,
+        at: u64,
+    ) -> Result<Self, AmfUpstreamError> {
+        use AmfUpstreamError::{Denied, InvalidRequest};
+        let (ship, pilot, session_end) = principal;
+        if ship != binding.ship || !matching_service(catalogue, binding, params, at) {
+            return Err(Denied);
+        }
+        let intent = VaultIntent::bind(action, pilot, binding, record, params, at)?;
+        // Match the upstream deny_unknown_fields Request without retaining its bytes.
+        let expires = params["expires"].as_u64().ok_or(InvalidRequest)?;
+        if expires > session_end {
+            return Err(Denied);
+        }
+        let payload = params["payload"].as_array().ok_or(InvalidRequest)?;
+        if params.as_object().map(|o| o.len()) != Some(7)
+            || payload.iter().any(|v| v.as_u64().is_none_or(|n| n > 255))
+        {
+            return Err(InvalidRequest);
+        }
+        let nonce: [u8; 16] =
+            serde_json::from_value(params["nonce"].clone()).map_err(|_| InvalidRequest)?;
+        if nonce == [0; 16] {
+            return Err(InvalidRequest);
+        }
+        Ok(Self {
+            action,
+            ship,
+            pilot,
+            provider: binding.id,
+            credential: record.secret_ref_id.ok_or(Denied)?,
+            binding_revision: binding.revision,
+            service: params["service"].as_str().ok_or(InvalidRequest)?.into(),
+            operation: params["operation"].as_str().ok_or(InvalidRequest)?.into(),
+            revision: params["revision"].as_u64().ok_or(InvalidRequest)?,
+            digest: params["digest"].as_str().ok_or(InvalidRequest)?.into(),
+            nonce,
+            expires,
+            intent,
+        })
+    }
+
+    // Equality is not a replay fence. Even an identical repeat cannot dispatch.
+    fn refusal(&self, pending: Option<&Self>) -> AmfUpstreamError {
+        if pending.is_some_and(|other| other != self) {
+            return AmfUpstreamError::Denied;
+        }
+        self.intent.refusal(pending.map(|other| &other.intent))
+    }
+}
+
 pub(super) async fn invoke(
     State(s): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
@@ -379,8 +457,9 @@ pub(super) async fn invoke(
         }
         // Avoid spending a Pilot approval on a call this transport cannot make.
         if binding.kind.requires_secret() {
-            let intent = VaultIntent::bind(
-                VaultAction::Invoke, ctx.user_id(), &binding, &record, &q.params, n,
+            let intent = VaultEnvelope::validate(
+                VaultAction::Invoke, (ctx.ship_id(), ctx.user_id(), a.expires),
+                &binding, &record, &canonical, &q.params, n,
             );
             return Ok(error(match intent {
                 Ok(request) => request.refusal(None),
@@ -513,8 +592,9 @@ pub(super) async fn test_provider(
             return Err(StatusCode::FORBIDDEN);
         }
         if binding.kind.requires_secret() {
-            let intent = VaultIntent::bind(
-                VaultAction::Test, ctx.user_id(), &binding, &record, &probe, n,
+            let intent = VaultEnvelope::validate(
+                VaultAction::Test, (ctx.ship_id(), ctx.user_id(), a.expires),
+                &binding, &record, &canonical, &probe, n,
             );
             return Ok(error(match intent {
                 Ok(request) => request.refusal(None),
@@ -661,8 +741,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vault_intent_never_promotes_matching_or_crossed_pending_use() {
+    fn vault_fixture() -> (GatewayProviderBinding, ConnectorRecord) {
         let b = GatewayProviderBinding {
             id: Uuid::new_v4(),
             ship: Uuid::new_v4(),
@@ -683,6 +762,70 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         };
+        (b, r)
+    }
+
+    #[tokio::test]
+    async fn vault_envelope_refuses_repeats_and_crossed_scope_without_dispatch() {
+        let (b, r) = vault_fixture();
+        let pilot = Uuid::new_v4();
+        let catalogue = json!({
+            "revision":7, "digest":"ab".repeat(32), "expires":100,
+            "guard":"required_per_call", "anp_ready":false,
+            "services":[{"service":"fixture","provider":b.kind.canonical_provider(),
+                         "operations":["health"]}]
+        });
+        let p = json!({
+            "service":"fixture", "operation":"health", "expires":90,
+            "revision":7, "digest":"ab".repeat(32), "nonce":vec![1u8; 16],
+            "payload":b"fixture-private-marker".to_vec()
+        });
+        let bind = |action, principal, params: &Value| {
+            VaultEnvelope::validate(action, principal, &b, &r, &catalogue, params, 50)
+        };
+        let principal = (b.ship, pilot, 95);
+        for action in [VaultAction::Test, VaultAction::Invoke] {
+            let first = bind(action, principal, &p).unwrap();
+            let repeat = bind(action, principal, &p).unwrap();
+            assert_eq!(first.refusal(None), AmfUpstreamError::Unavailable);
+            assert_eq!(repeat.refusal(Some(&first)), AmfUpstreamError::Unavailable);
+            let response = error(first.refusal(None));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 128).await.unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result, json!({"outcome":"unavailable","retryable":false}));
+            let other = bind(action, (b.ship, Uuid::new_v4(), 95), &p).unwrap();
+            assert_eq!(first.refusal(Some(&other)), AmfUpstreamError::Denied);
+            let mut changed = p.clone();
+            changed["payload"] = json!([42]);
+            let different = bind(action, principal, &changed).unwrap();
+            assert_eq!(first.refusal(Some(&different)), AmfUpstreamError::Denied);
+            assert!(bind(action, (Uuid::new_v4(), pilot, 95), &p).is_err());
+            assert!(bind(action, (b.ship, pilot, 89), &p).is_err());
+            for (key, value) in [
+                ("revision", json!(6)),
+                ("expires", json!(50)),
+                ("digest", Value::Null),
+                ("digest", json!("cd".repeat(32))),
+                ("nonce", json!(vec![0u8; 16])),
+                ("nonce", json!([1])),
+                ("payload", json!([256])),
+                ("extra", json!(true)),
+            ] {
+                let mut bad = p.clone();
+                bad[key] = value;
+                assert!(bind(action, principal, &bad).is_err());
+            }
+            let mut crossed = catalogue.clone();
+            crossed["services"][0]["provider"] = json!("another");
+            assert!(VaultEnvelope::validate(action, principal, &b, &r, &crossed, &p, 50).is_err());
+        }
+    }
+
+    #[test]
+    fn vault_intent_never_promotes_matching_or_crossed_pending_use() {
+        let (b, r) = vault_fixture();
         let pilot = Uuid::new_v4();
         let p = json!({"operation":"health","expires":90,"revision":7,"digest":"ab".repeat(32)});
         let bind = |action, user, record: &ConnectorRecord, params: &Value| {
