@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import runpy
+import re
+import selectors
+import time
 import shutil
 import stat
 import subprocess
@@ -44,6 +47,55 @@ def pin(root):
     return digest.hexdigest()
 
 
+def diagnostic(data):
+    if re.fullmatch(
+            rb"A6 (?:frozen|descriptor|session|bind|snapshot|page|current|invariant) "
+            rb"(?:(?:copy)?(?:zero|notes|sellxbuy)|probe) [0-9]{1,3} "
+            rb"(?:config|profile|request|clock|connect|busy|peer|rejected|protocol|exchange|panic) "
+            rb"[0-9]{1,6}\n", data):
+        return data.decode("ascii").strip()
+    return "A6 probe failed"
+
+
+def probe_read(root, probe, lifetime):
+    out = bytearray()
+    err = bytearray()
+    deadline = time.monotonic() + 90
+    try:
+        with selectors.DefaultSelector() as poll, subprocess.Popen(
+                [str(probe)], cwd=root, env={}, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE) as child:
+            try:
+                poll.register(child.stdout, selectors.EVENT_READ)
+                poll.register(child.stderr, selectors.EVENT_READ)
+                while poll.get_map():
+                    ready = poll.select(max(0, deadline - time.monotonic()))
+                    require(ready)
+                    for key, _ in ready:
+                        chunk = os.read(key.fd, 4096)
+                        if not chunk:
+                            poll.unregister(key.fileobj)
+                        elif key.fileobj is child.stderr:
+                            remaining = 4096 - len(err)
+                            err.extend(chunk[:remaining])
+                            require(len(chunk) <= remaining)
+                        else:
+                            require(len(out) + len(chunk) < 65536)
+                            out.extend(chunk)
+                require(child.wait(timeout=max(0, deadline - time.monotonic())) == 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        return json.loads(out)
+    except Exception:
+        print(diagnostic(bytes(err)), file=sys.stderr)
+        fd = os.open(root / f"probe-{lifetime}.stderr",
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as private:
+            private.write(err)
+        raise
+
+
 def compare(report):
     require(len(report) == 6)
     apps = {entry["app"]: entry for entry in report}
@@ -52,6 +104,10 @@ def compare(report):
         source, restored = apps[app], apps["copy" + app]
         require(source["epoch"] == 1 and restored["epoch"] == 2)
         require(source["policy_epoch"] == restored["policy_epoch"])
+        for field in ("name", "id", "generation", "revision", "count", "sha256"):
+            if [t[field] for t in source["tables"]] != [t[field] for t in restored["tables"]]:
+                print("A6 compare", app, field, file=sys.stderr)
+                raise ValueError
         require(source["tables"] == restored["tables"])
         tables = source["tables"]
         require(sorted(t["name"] for t in tables) == sorted(["records", *names.split()]))
@@ -88,13 +144,10 @@ def run(directory, expected, probe_sha):
         lab.cli("reconnect", "db", "slot" + app, "copy" + app)
     reports = []
     try:
-        for _ in range(2):
+        for lifetime in (1, 2):
             lab.start([*APPS, *("copy" + a for a in APPS)])
-            result = subprocess.run([str(probe)], cwd=root, env={}, capture_output=True,
-                                    check=True, timeout=90)
+            report = probe_read(root, probe, lifetime)
             lab.stop()
-            require(len(result.stdout) < 65536)
-            report = json.loads(result.stdout)
             compare(report)
             reports.append(report)
     finally:
@@ -111,5 +164,10 @@ def run(directory, expected, probe_sha):
 if __name__ == "__main__":
     try:
         run(*sys.argv[1:])
-    except Exception:
+    except Exception as exc:
+        frame = exc.__traceback__
+        while (frame.tb_next and frame.tb_next.tb_frame.f_code.co_filename == __file__
+               and frame.tb_next.tb_frame.f_code.co_name != "require"):
+            frame = frame.tb_next
+        print("A6 verifier line", frame.tb_lineno, file=sys.stderr)
         sys.exit("A6 refused. Preserve the private fixture for review.")

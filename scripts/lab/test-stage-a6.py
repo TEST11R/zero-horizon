@@ -1,5 +1,7 @@
 """AI work, NOT RELEASE, not independently reviewed by a human specialist."""
+from contextlib import redirect_stderr
 from copy import deepcopy
+import io
 from pathlib import Path
 import runpy
 import tempfile
@@ -28,6 +30,27 @@ class Comparison(unittest.TestCase):
             bad[1][key] = value
             with self.assertRaises(ValueError):
                 a6["compare"](bad)
+
+    def test_probe_diagnostic_allowlist(self):
+        good = b"A6 snapshot copyzero 2 rejected 65\n"
+        self.assertEqual(a6["diagnostic"](good), good.decode().strip())
+        for bad in (good + b"extra", good.replace(b"copyzero", b"/private"),
+                    good.replace(b"rejected", b"unknown"), b"x" * 4097):
+            self.assertEqual(a6["diagnostic"](bad), "A6 probe failed")
+
+    def test_bounded_private_probe_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            probe = base / "synthetic"
+            probe.write_text("#!/usr/bin/python3\nimport os\nos.write(2, b'x' * 8192)\nraise SystemExit(1)\n")
+            probe.chmod(0o700)
+            messages = io.StringIO()
+            with redirect_stderr(messages), self.assertRaises(ValueError):
+                a6["probe_read"](base, probe, 1)
+            private = base / "probe-1.stderr"
+            self.assertEqual(private.read_bytes(), b"x" * 4096)
+            self.assertEqual(private.stat().st_mode & 0o077, 0)
+            self.assertEqual(messages.getvalue(), "A6 probe failed\n")
 
     def test_pin(self):
         with tempfile.TemporaryDirectory() as root:

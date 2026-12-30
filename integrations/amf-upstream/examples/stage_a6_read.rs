@@ -1,6 +1,6 @@
 //! AI work, NOT RELEASE, not independently reviewed by a human specialist.
 //! Only for the private Stage A6 clone. Never connect via an original descriptor.
-use libssdb::client::{Endpoint, Session};
+use libssdb::client::{Endpoint, Error, Session};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read};
@@ -15,13 +15,45 @@ fn id() -> [u8; 16] {
     value
 }
 
+// Only fixed labels, source line and ordinal. Never render a library error,
+// descriptor, row, key, panic payload or filesystem location.
+#[track_caller]
+fn checked<T>(result: Result<T, Error>, stage: &'static str, app: &str, table: usize) -> T {
+    let line = std::panic::Location::caller().line();
+    result.unwrap_or_else(|error| {
+        let class = match error {
+            Error::Config => "config",
+            Error::Profile => "profile",
+            Error::Request => "request",
+            Error::Clock => "clock",
+            Error::Connect(_) => "connect",
+            Error::Busy => "busy",
+            Error::Peer => "peer",
+            Error::Rejected => "rejected",
+            Error::Protocol => "protocol",
+            Error::Exchange(_) => "exchange",
+        };
+        eprintln!("A6 {stage} {app} {table} {class} {line}");
+        std::process::exit(1);
+    })
+}
+
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let line = info.location().map_or(0, |loc| loc.line());
+        eprintln!("A6 invariant probe 0 panic {line}");
+    }));
     let root = std::env::current_dir().unwrap();
     assert!(root.starts_with("/var/tmp"));
     let apps = root.join("db/apps");
     let mut report = Vec::new();
     for name in ["zero", "notes", "sellxbuy"] {
-        let old = Endpoint::read(&root.join("frozen/apps").join(name).join("connection")).unwrap();
+        let old = checked(
+            Endpoint::read(&root.join("frozen/apps").join(name).join("connection")),
+            "frozen",
+            name,
+            0,
+        );
         for restored in [false, true] {
             let app = if restored {
                 format!("copy{name}")
@@ -31,7 +63,7 @@ fn main() {
             let dir = apps.join(&app);
             let path = dir.join("connection");
             assert!(path.canonicalize().unwrap() == path);
-            let ep = Endpoint::read(&path).unwrap();
+            let ep = checked(Endpoint::read(&path), "descriptor", &app, 0);
             assert!(ep.socket == dir.join("nsoe.sock"));
             assert!(ep.key.canonicalize().unwrap().parent() == Some(dir.as_path()));
             assert!(ep.key == dir.join("seed"));
@@ -50,18 +82,20 @@ fn main() {
                 identity.update(part);
             }
             let mut tables = Vec::new();
-            for table in &ep.tables {
+            for (index, table) in ep.tables.iter().enumerate() {
+                let slot = index + 1;
                 let prior = old.tables.iter().find(|t| t.name == table.name).unwrap();
                 assert!(prior.id == table.id && prior.columns == 2 && table.columns == 2);
                 if !restored {
                     assert!(prior.read == table.read && prior.write == table.write);
                 }
-                let session = Session::open(&path).unwrap().bind(&table.name).unwrap();
-                let stamp = session.projection_snapshot(id()).unwrap();
-                let page = stamp.page(id(), &[0, 1], None, 8).unwrap();
+                let client = checked(Session::open(&path), "session", &app, slot);
+                let session = checked(client.bind(&table.name), "bind", &app, slot);
+                let stamp = checked(session.projection_snapshot(id()), "snapshot", &app, slot);
+                let page = checked(stamp.page(id(), &[0, 1], None, 8), "page", &app, slot);
                 assert!(page.generation == stamp.generation());
                 assert!(page.next_after.is_none() && page.rows.is_empty());
-                stamp.verify_current(id()).unwrap();
+                checked(stamp.verify_current(id()), "current", &app, slot);
                 tables.push(json!({
                     "name":table.name, "id":table.id, "generation":stamp.generation(),
                     "revision":stamp.schema_revision(), "count":page.rows.len(),
