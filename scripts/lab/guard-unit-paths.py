@@ -17,7 +17,12 @@ PERMANENT = (
 FIELDS = ("Id", "ActiveState", "ExecStart", "WorkingDirectory", "ReadWritePaths",
           "FragmentPath", "DropInPaths", "RootDirectory", "EnvironmentFiles",
           "BindPaths", "BindReadOnlyPaths", "ReadOnlyPaths", "ExecStartPre",
-          "ExecStartPost", "ExecStop", "ExecStopPost", "ExecReload", "MainPID")
+          "ExecStartPost", "ExecStop", "ExecStopPost", "ExecReload", "MainPID", "SubState")
+# systemctl show --all can omit empty structured arrays and print several
+# entries for nonempty ones. Never collapse repeated commands into a dict.
+STRUCTURED = {"EnvironmentFiles", "ExecStart", "ExecStartPre", "ExecStartPost",
+              "ExecStop", "ExecStopPost", "ExecReload"}
+CORE = set(FIELDS) - STRUCTURED
 
 
 def systemctl(*args):
@@ -35,12 +40,26 @@ def running():
 
 
 def references(block):
-    props = dict(line.split("=", 1) for line in block.splitlines())
-    if not all(k in props for k in FIELDS) or not props["Id"] or not props["ActiveState"]:
+    props = {}
+    entries = []
+    for line in block.splitlines():
+        key, value = line.split("=", 1)
+        if key in CORE:
+            if key in props:
+                raise ValueError
+            props[key] = value
+        elif key not in STRUCTURED:
+            raise ValueError
+        entries.append((key, value))
+    if (props.keys() != CORE or not props["Id"] or not props["SubState"]
+            or props["ActiveState"] not in {"active", "activating", "reloading", "deactivating"}
+            or not re.fullmatch(r"0|[1-9][0-9]*", props["MainPID"])):
         raise ValueError
-    for key in FIELDS:
-        value = props[key]
-        if key in ("Id", "ActiveState", "MainPID"):
+    exited = (props["ActiveState"], props["SubState"], props["MainPID"]) == ("active", "exited", "0")
+    if not exited and not any(k == "ExecStart" and v.strip() for k, v in entries):
+        raise ValueError
+    for key, value in entries:
+        if key in ("Id", "ActiveState", "MainPID", "SubState"):
             continue
         if key == "WorkingDirectory" and value:
             if not value.startswith("/"):
