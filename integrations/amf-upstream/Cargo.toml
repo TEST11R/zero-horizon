@@ -2,6 +2,8 @@
 name = "zero-horizon-amf-upstream"
 version = "0.1.0"
 edition = "2024"
+# Default/external-auth baseline only. Optional native-auth requires stable Rust 1.95.0
+# due to pinned canonical Arcum Auth syntax; use scripts/test-platform-native.sh.
 rust-version = "1.88"
 publish = false
 
