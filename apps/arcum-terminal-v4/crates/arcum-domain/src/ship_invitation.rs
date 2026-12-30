@@ -56,6 +56,21 @@ pub struct InvitationRequest {
     pub expires: u64,
 }
 
+/// Non-secret projection; never returns the protected hash or bearer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationMetadata {
+    pub id: Uuid,
+    pub ship: Uuid,
+    pub issuer: Uuid,
+    pub recipient: Uuid,
+    pub membership: Uuid,
+    pub policy_revision: u64,
+    pub issued: u64,
+    pub expires: u64,
+    pub revision: u64,
+    pub state: InvitationState,
+}
+
 fn scoped_hash(id: Uuid, ship: Uuid, recipient: Uuid, secret: &[u8; 32]) -> [u8; 32] {
     let mut preimage = Vec::with_capacity(112);
     preimage.extend_from_slice(b"arcum-human-invitation-v1");
@@ -107,7 +122,23 @@ impl HumanInvitation {
         self.revision
     }
 
-    fn valid_pending(&self) -> bool {
+    pub fn metadata(&self) -> InvitationMetadata {
+        InvitationMetadata {
+            id: self.id,
+            ship: self.ship,
+            issuer: self.issuer,
+            recipient: self.recipient,
+            membership: self.membership,
+            policy_revision: self.policy_revision,
+            issued: self.issued,
+            expires: self.expires,
+            revision: self.revision,
+            state: self.state,
+        }
+    }
+
+    /// The native reader must check row metadata against this validated body.
+    pub fn valid_record(&self) -> bool {
         let ids = [
             self.id,
             self.ship,
@@ -125,8 +156,15 @@ impl HumanInvitation {
             && self.expires > self.issued
             && self.expires - self.issued <= MAX_INVITATION_TTL
             && self.digest != [0; 32]
-            && self.state == InvitationState::Pending
-            && self.revision == 1
+            && matches!(
+                (self.state, self.revision),
+                (InvitationState::Pending, 1)
+                    | (InvitationState::Consumed | InvitationState::Revoked, 2)
+            )
+    }
+
+    fn valid_pending(&self) -> bool {
+        self.valid_record() && self.state == InvitationState::Pending
     }
 
     fn current_issuer(&self, snapshot: &ShipMemberships) -> Result<ShipContext, InvitationDenied> {

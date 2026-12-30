@@ -2050,3 +2050,157 @@ fn native_phase8_enrollment_and_audit_survive_sigkill() {
     fs::remove_dir_all(&parent).unwrap();
     println!("NATIVE-PHASE8-ENROLLMENT-AUDIT-SIGKILL-PASS exact signed identity, enrollment event and audit survived; revocation and replay denied after second crash");
 }
+
+
+#[test]
+fn native_human_invitation_cas_and_restart() {
+    use arcum_domain::{ship::{PilotKind, ShipRole}, ship_invitation::{InvitationRequest, InvitationState}};
+    use arcum_store::{
+        route_registry::RouteRegistry,
+        ship_authority::{
+            invitation::{InvitationAction, ShipInvitationStore},
+            ShipAuthorityReader, FENCE_ID, MEMBERSHIP_COLUMNS, MEMBERSHIP_TABLE,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use std::os::unix::net::UnixStream;
+    let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+        std::env::var("ARCUM_SSDB_SHA256").expect("qualified CLI digest")
+    );
+    let parent = PathBuf::from(std::env::var_os("ARCUM_MAP_LAB").expect("disposable lab"))
+        .join(format!("inv-{}", &Uuid::new_v4().simple().to_string()[..12]));
+    fs::create_dir(&parent).unwrap();
+    let db = parent.join("db");
+    let dbs = db.to_str().unwrap();
+    run(&bin, &["init", dbs]);
+    for name in ["ship-a", "ship-b"] {
+        let mut args = vec!["enroll".to_string(), dbs.into(), name.into(), "private".into()];
+        args.extend(ENROLL_POLICY.iter().map(|(k, v)| format!("{k}={v}")));
+        run(&bin, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut table = vec!["table", dbs, name, "create", MEMBERSHIP_TABLE];
+        table.extend(MEMBERSHIP_COLUMNS);
+        run(&bin, &table);
+    }
+    let a = db.join("apps/ship-a/connection");
+    let b = db.join("apps/ship-b/connection");
+    let ea = Endpoint::read(&a).unwrap();
+    let eb = Endpoint::read(&b).unwrap();
+    let mut engine = Engine { bin: bin.clone(), db: db.clone(), process: None };
+    let launch = |engine: &mut Engine| {
+        engine.process = Some(Command::new(&bin)
+            .args(["serve", dbs])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(parent.join("engine.log")).unwrap()))
+            .spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while UnixStream::connect(&ea.socket).is_err() || UnixStream::connect(&eb.socket).is_err() {
+            assert!(engine.process.as_mut().unwrap().try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    launch(&mut engine);
+    let ship = Uuid::new_v4();
+    let foreign = Uuid::new_v4();
+    let master = Uuid::new_v4();
+    let crew = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let seed = |connection: &Path, owner: Uuid, members: &[(Uuid, &str)]| {
+        let s = Session::open(connection).unwrap().bind(MEMBERSHIP_TABLE).unwrap();
+        let owner = owner.to_string();
+        for (i, (user, role)) in members.iter().enumerate() {
+            s.insert(*Uuid::new_v4().as_bytes(), i as u64 + 2, &[
+                ScalarRef::Text(&Uuid::new_v4().to_string()),
+                ScalarRef::Text(&owner), ScalarRef::Text(&user.to_string()),
+                ScalarRef::Text(role), ScalarRef::Text("ACTIVE"), ScalarRef::Integer(1),
+            ]).unwrap();
+        }
+        s.insert(*Uuid::new_v4().as_bytes(), 1, &[
+            ScalarRef::Text(FENCE_ID), ScalarRef::Text(&owner),
+            ScalarRef::Text(&(members.len() + 2).to_string()),
+            ScalarRef::Text("FENCE"), ScalarRef::Text("ACTIVE"), ScalarRef::Integer(1),
+        ]).unwrap();
+    };
+    seed(&a, ship, &[(master, "MASTER"), (crew, "CREW")]);
+    seed(&b, foreign, &[(other, "MASTER")]);
+    let ra = route(ship, &ea);
+    let rb = route(foreign, &eb);
+    let registry = RouteRegistry::validate(vec![ra, rb]).unwrap();
+    let reader = ShipAuthorityReader::open(&registry, ra.scope, &a).unwrap();
+    let members = reader.memberships(ra.scope).unwrap();
+    let ctx = members.select(master).unwrap();
+    let crew_ctx = members.select(crew).unwrap();
+    let foreign_ctx = ShipAuthorityReader::open(&registry, rb.scope, &b).unwrap()
+        .memberships(rb.scope).unwrap().select(other).unwrap();
+    let store = ShipInvitationStore::open(&registry, ra.scope, &a).unwrap();
+    let foreign_store = ShipInvitationStore::open(&registry, rb.scope, &b).unwrap();
+    let request = || InvitationRequest {
+        id: Uuid::new_v4(), recipient: Uuid::new_v4(), membership: Uuid::new_v4(),
+        issued: 10, expires: 20,
+    };
+    let secret = [71; 32]; // disposable fixture only
+    let revoked = request();
+    assert!(store.issue(&crew_ctx, revoked, &secret).is_err());
+    assert!(store.issue(&foreign_ctx, revoked, &secret).is_err());
+    store.issue(&ctx, revoked, &secret).unwrap();
+    let revoke_request = Uuid::new_v4();
+    assert!(store.revoke(&crew_ctx, revoked.id, revoke_request, 12).is_err());
+    store.revoke(&ctx, revoked.id, revoke_request, 12).unwrap();
+    assert!(store.redeem_authenticated(revoked.id, Uuid::new_v4(), revoked.recipient, &secret, 15).is_err());
+    let admission = request();
+    store.issue(&ctx, admission, &secret).unwrap();
+    assert!(store.issue(&ctx, admission, &secret).is_err());
+    assert!(foreign_store.inspect(&foreign_ctx, admission.id).unwrap().is_none());
+    for (recipient, key, now) in [
+        (Uuid::new_v4(), secret, 15),
+        (admission.recipient, [72; 32], 15),
+        (admission.recipient, secret, 20),
+    ] {
+        assert!(store.redeem_authenticated(admission.id, Uuid::new_v4(), recipient, &key, now).is_err());
+    }
+    assert!(reader.memberships(ra.scope).unwrap().select(admission.recipient).is_err());
+    // A duplicate immutable intent refuses the entire commit; no membership.
+    assert!(store.redeem_authenticated(admission.id, revoked.id, admission.recipient, &secret, 15).is_err());
+    assert_eq!(store.inspect(&ctx, admission.id).unwrap().unwrap().state, InvitationState::Pending);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let run_claim = |store: ShipInvitationStore, barrier: std::sync::Arc<std::sync::Barrier>| {
+        std::thread::spawn(move || {
+            barrier.wait();
+            store.redeem_authenticated(admission.id, Uuid::new_v4(), admission.recipient, &secret, 15)
+        })
+    };
+    let left = run_claim(store.clone(), barrier.clone());
+    let right = run_claim(store.clone(), barrier);
+    let left = left.join().unwrap();
+    let right = right.join().unwrap();
+    assert_ne!(left.is_ok(), right.is_ok());
+    let receipt = left.or(right).unwrap();
+    assert_eq!(receipt.new_scope.policy_revision, 2);
+    assert!(reader.memberships(ra.scope).is_err());
+    drop((reader, store, foreign_store));
+    // Real engine death/restart; no replacement database.
+    let mut child = engine.process.take().unwrap();
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    launch(&mut engine);
+    let new_route = RackRoute { scope: receipt.new_scope, ..ra };
+    let registry = RouteRegistry::validate(vec![new_route, rb]).unwrap();
+    let reader = ShipAuthorityReader::open(&registry, receipt.new_scope, &a).unwrap();
+    let members = reader.memberships(receipt.new_scope).unwrap();
+    let ctx = members.select(master).unwrap();
+    let pilot = members.select(admission.recipient).unwrap();
+    assert_eq!(pilot.membership_id(), admission.membership);
+    assert_eq!(pilot.role(), ShipRole::Crew);
+    assert_eq!(pilot.pilot_kind(), PilotKind::Human);
+    let store = ShipInvitationStore::open(&registry, receipt.new_scope, &a).unwrap();
+    assert_eq!(store.inspect(&ctx, admission.id).unwrap().unwrap().state, InvitationState::Consumed);
+    assert_eq!(store.reconcile(&ctx, receipt.intent.request).unwrap(), Some(receipt.intent));
+    assert_eq!(store.reconcile(&ctx, revoke_request).unwrap().unwrap().action, InvitationAction::Revoked);
+    assert!(store.reconcile(&pilot, receipt.intent.request).is_err());
+    assert!(store.redeem_authenticated(admission.id, Uuid::new_v4(), admission.recipient, &secret, 15).is_err());
+    drop((store, reader));
+    drop(engine);
+    fs::remove_dir_all(&parent).unwrap();
+}

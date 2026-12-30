@@ -319,6 +319,57 @@ impl NativeRows {
         updates: Vec<(u64, u64, Row)>,
         inserts: Vec<Row>,
     ) -> Result<(), StoreError> {
+        self.commit_at_policy(snap, updates, inserts, self.0.scope.policy_revision)
+    }
+
+    /// Human admission changes the membership set and therefore advances the
+    /// exact Ship policy revision. All associated rows are committed together.
+    pub(super) fn commit_human_admission(
+        &self,
+        snap: &Snapshot,
+        updates: Vec<(u64, u64, Row)>,
+        mut inserts: Vec<Row>,
+        member: ShipMembership,
+    ) -> Result<ScopeKey, StoreError> {
+        let scope = self.0.scope;
+        let next_policy = scope.policy_revision.checked_add(1).ok_or(StoreError::Limit)?;
+        if member.ship_id != scope.tenant
+            || member.role != ShipRole::Crew
+            || member.pilot_kind != PilotKind::Human
+            || !member.active
+            || member.revision != 1
+        {
+            return Err(StoreError::Denied);
+        }
+        let mut proposed: Vec<_> = snap.members.iter().map(|r| r.member.clone()).collect();
+        proposed.push(member.clone());
+        ShipMemberships::validate(scope.tenant, next_policy, proposed)
+            .map_err(|_| StoreError::Denied)?;
+        let last_insert = snap.next_row.checked_add(
+            u64::try_from(inserts.len()).map_err(|_| StoreError::Limit)?,
+        ).ok_or(StoreError::Limit)?;
+        if last_insert > crate::schema::MAX_STORED_ROWS {
+            return Err(StoreError::Limit);
+        }
+        inserts.push(Row {
+            id: member.id.to_string(),
+            owner: scope.tenant.to_string(),
+            body: member.user_id.to_string(),
+            kind: "CREW",
+            state: "ACTIVE".into(),
+            revision: 1,
+        });
+        self.commit_at_policy(snap, updates, inserts, next_policy)?;
+        Ok(ScopeKey { policy_revision: next_policy, ..scope })
+    }
+
+    fn commit_at_policy(
+        &self,
+        snap: &Snapshot,
+        updates: Vec<(u64, u64, Row)>,
+        inserts: Vec<Row>,
+        policy_revision: u64,
+    ) -> Result<(), StoreError> {
         if updates.len() + inserts.len() > 15 || updates.is_empty() && inserts.is_empty() {
             return Err(StoreError::Limit);
         }
@@ -345,7 +396,7 @@ impl NativeRows {
                 body: next.to_string(),
                 kind: "FENCE",
                 state: "ACTIVE".into(),
-                revision: revision(scope.policy_revision)?,
+                revision: revision(policy_revision)?,
             },
         ));
         rows.sort_by_key(|r| r.0);
