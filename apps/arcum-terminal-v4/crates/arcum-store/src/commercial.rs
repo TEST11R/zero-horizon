@@ -276,7 +276,6 @@ impl Rack {
             || schema != "V1"
             || *rev != i64::try_from(self.scope.policy_revision).map_err(|_| StoreError::Limit)?
             || n < 2
-            || n > crate::schema::MAX_STORED_ROWS + 1
             || n.to_string() != *next
         {
             return Err(StoreError::Denied);
@@ -409,9 +408,6 @@ impl Rack {
         for r in inserts {
             rows.push((next, None, r));
             next = next.checked_add(1).ok_or(StoreError::Limit)?;
-        }
-        if next > crate::schema::MAX_STORED_ROWS + 1 {
-            return Err(StoreError::Limit);
         }
         rows.push((
             FENCE_ROW,

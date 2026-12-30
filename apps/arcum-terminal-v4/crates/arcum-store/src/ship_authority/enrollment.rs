@@ -313,9 +313,6 @@ impl ShipEnrollmentStore {
         next: u64,
         mut rows: Vec<(u64, Option<u64>, Row)>,
     ) -> Result<(), StoreError> {
-        if next > crate::schema::MAX_STORED_ROWS + 1 {
-            return Err(StoreError::Limit);
-        }
         rows.push((
             FENCE_ROW,
             Some(snap.fence_version),

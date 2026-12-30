@@ -370,7 +370,7 @@ fn decode_fence(values: &[Scalar], scope: ScopeKey) -> Result<u64, StoreError> {
         return Err(StoreError::Denied);
     }
     let n = next.parse::<u64>().map_err(|_| StoreError::Decode)?;
-    if n.to_string() != *next || n < 2 || n > crate::schema::MAX_STORED_ROWS + 1 {
+    if n.to_string() != *next || n < 2 {
         return Err(StoreError::Decode);
     }
     Ok(n)
@@ -755,8 +755,15 @@ mod tests {
             }
         )
         .is_err());
-        v[2] = Scalar::Text("0005".into());
-        assert!(decode_fence(&v, scope).is_err());
+        let last = crate::schema::MAX_STORED_ROWS;
+        for n in [2, last, u64::MAX] {
+            v[2] = Scalar::Text(n.to_string());
+            assert_eq!(decode_fence(&v, scope).unwrap(), n);
+        }
+        for invalid in ["0", "1", "0005", "18446744073709551616"] {
+            v[2] = Scalar::Text(invalid.into());
+            assert!(matches!(decode_fence(&v, scope), Err(StoreError::Decode)));
+        }
     }
 }
 

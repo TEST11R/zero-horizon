@@ -335,9 +335,6 @@ impl NativeRows {
             rows.push((next, None, value));
             next = next.checked_add(1).ok_or(StoreError::Limit)?;
         }
-        if next > crate::schema::MAX_STORED_ROWS + 1 {
-            return Err(StoreError::Limit);
-        }
         let scope = self.0.scope;
         rows.push((
             FENCE_ROW,

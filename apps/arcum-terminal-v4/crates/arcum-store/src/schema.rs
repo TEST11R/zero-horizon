@@ -17,6 +17,9 @@ pub const RECORD_BUDGET: u32 = 4_096;
 /// Local durable stores allocate row identifiers without the legacy 4,096-row cap.
 /// The final identifier is reserved so an allocator can always advance once more.
 pub const MAX_STORED_ROWS: u64 = u64::MAX - 1;
+// Ship and commercial fences store the next row, including the exhausted
+// sentinel. A smaller row cap would require explicit upper-bound checks.
+const _: () = assert!(MAX_STORED_ROWS + 1 == u64::MAX);
 pub const REQUEST_BYTES: u32 = 16_384;
 pub const OUTPUT_BYTES: u32 = 65_536;
 /// Engine match limit. A filter that would return more than this is rejected.
