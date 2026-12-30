@@ -1,7 +1,10 @@
 """Disposable Chromium acceptance for the Zero HTTPS owner panel.
 
 Run with Python Playwright, Chromium and OpenSSL. The default mode uses a
-synthetic local-pair command. --native is only for the external startup lab.
+synthetic local-pair command. --native and --cpu-only use the external startup lab.
+For CPU-only use test-platform-native.sh with AMF_PLATFORM_PANEL_BROWSER=cpu-only,
+AMF_PLATFORM_EXTERNAL_STARTUP=1, AMF_PLATFORM_EXTERNAL_CPU=1, AMF_PLATFORM_OWNER_TRUST=1
+and the existing pinned CPU and native fixture inputs. Leave metric support off.
 --stock DIR uses compiled unbound runtime and owner CLI binaries from DIR. No service, existing
 browser profile, installed Zero binaries or real owner credentials are used.
 AI work, NOT RELEASE, not independently reviewed by a human specialist.
@@ -289,7 +292,54 @@ def exercise(root, browser, port):
     context.close()
 
 
-def native_exercise(root, browser, port, lab, pid, bound):
+CPU_TARGETS = ("endpoint", "local-llm")
+
+
+def cpu_slots(status, original=None):
+    """An unbound slot can retain the default enabled preference. Never change it."""
+    assert status["authority"] == "runtime_owner_only"
+    assert status["effect_authority"] == "independent_canonical_guard_required"
+    assert status["anp_ready"] is False and status["routing"]["remote_data_plane_ready"] is False
+    assert status["routing"]["mode"] == "local_standalone"
+    slots = {k: status[k] for k in (*CPU_TARGETS, "r2d2")}
+    for k, slot in slots.items():
+        assert slot["bound"] is (k in CPU_TARGETS)
+        assert type(slot["revision"]) is int and 0 < slot["revision"] < 2**53
+        assert type(slot["enabled"]) is bool
+        effective = slot["bound"] and slot["enabled"] and slots["endpoint"]["enabled"]
+        assert slot["effective"] is effective
+    if original is None:
+        assert all(slots[k]["effective"] for k in CPU_TARGETS)
+    else:
+        assert slots["r2d2"] == original["r2d2"]
+    return slots
+
+
+def cpu_diagnostics(status):
+    d = status["diagnostics"]
+    assert d["r2d2"] is None
+    cpu = d["local_llm"]
+    assert cpu["artifact_integrity_verified"] is True
+    assert cpu["context_tokens"] == 512 and type(cpu["threads"]) is int and cpu["threads"] == 1
+    assert cpu["execution_target"] == "local_zero_workload"
+    assert cpu["effect_authority"] == "independent_canonical_guard_required"
+    catalogue = d["catalogue"]
+    assert catalogue["within_observed_expiry"] is True
+    services = catalogue["services"]
+    assert any(s["service"] == "ai.local-inference" and s["provider"] == "ai.local-llm"
+               and "ai.infer" in s["operations"] for s in services)
+    assert all(s["provider"] != "ai.r2d2" and "metric.calc" not in s["operations"]
+               for s in services)
+    return cpu
+
+
+def cpu_target(target):
+    if target not in CPU_TARGETS:
+        raise ValueError("CPU-only fixture refuses this control")
+    return target
+
+
+def native_exercise(root, browser, port, lab, pid, bound, *, cpu_only=False):
     """The fixture owns the runtime. This function never installs a backend."""
     from playwright.sync_api import expect
     import struct
@@ -309,24 +359,41 @@ def native_exercise(root, browser, port, lab, pid, bound):
     targets = ("endpoint", "local-llm", "r2d2")
     pair = root / "bin" / "mini-horizon-local-pair"
 
+    start = None
+    initial_cpu = None
+
     def read():
+        nonlocal initial_cpu
         raw = subprocess.check_output([pair, sock, "amf-status"], timeout=5,
                                       stderr=subprocess.DEVNULL, env={"HOME": str(root)})
         status = json.loads(raw)
         assert status["anp_ready"] is False
         assert status["routing"]["remote_data_plane_ready"] is False
         assert status["authority"] == "runtime_owner_only"
+        if cpu_only:
+            if start is None:
+                initial_cpu = cpu_diagnostics(status)
+            return cpu_slots(status, start)
         assert all(status[k]["bound"] is bound for k in targets)
         return {k: status[k] for k in targets}
 
     start = read()
     origin = "https://127.0.0.1:" + str(port)
     ctx = browser.new_context(service_workers="block")
-    ctx.route("**/*", lambda route: route.continue_() if
-              route.request.url.startswith(origin + "/") else route.abort())
+    def restrict(route):
+        request = route.request
+        if not request.url.startswith(origin + "/"):
+            return route.abort()
+        if cpu_only and request.url == origin + TOGGLE and request.method == "POST":
+            if request.post_data_json["target"] not in CPU_TARGETS:
+                errors.append("unexpected CPU-only target")
+                return route.abort()
+        return route.continue_()
+
+    errors = []
+    ctx.route("**/*", restrict)
     page = ctx.new_page()
     page.set_default_timeout(7500)
-    errors = []
     page.on("pageerror", lambda e: errors.append(e.name))
 
     def visit(area):
@@ -334,10 +401,14 @@ def native_exercise(root, browser, port, lab, pid, bound):
             page.locator('nav [data-v="' + area + '"]').click()
         assert result.value.status == 200
         status = result.value.json()
+        if cpu_only:
+            cpu_slots(status, start)
         assert read() == {k: status[k] for k in targets}
         return status
 
     def change(target, enabled):
+        if cpu_only:
+            cpu_target(target)
         before = read()
         assert before[target]["enabled"] is not enabled
         button = page.locator('[data-native="' + target + '"]')
@@ -349,12 +420,15 @@ def native_exercise(root, browser, port, lab, pid, bound):
         expected[target]["revision"] += 1
         expected[target]["enabled"] = enabled
         for k in targets:
-            expected[k]["effective"] = expected[k]["enabled"] and expected["endpoint"]["enabled"]
+            expected[k]["effective"] = (expected[k]["bound"] and expected[k]["enabled"]
+                                        and expected["endpoint"]["enabled"])
         assert read() == expected == {k: result.value.json()[k] for k in targets}
         expect(button).to_have_text("Disable" if enabled else "Enable")
         return before[target]["revision"]
 
     def post(body, csrf):
+        if cpu_only:
+            cpu_target(body["target"])
         return page.evaluate("""async ([body,csrf]) => {
             const headers={'Content-Type':'application/json'};
             if (csrf) headers['X-ZH-Native-Control']='1';
@@ -362,7 +436,65 @@ def native_exercise(root, browser, port, lab, pid, bound):
               {method:'POST', headers, body:JSON.stringify(body)})).status;
         }""", [body, csrf])
 
+    def cpu_browser():
+        def login():
+            page.goto(origin)
+            expect(page.locator("#t")).to_be_visible()
+            assert post(body, True) == 401
+            page.locator("#t").fill((root / "panel-admin.token").read_text())
+            page.locator("#t").press("Enter")
+            expect(page.locator('nav [data-v="fabric"]')).to_be_visible()
+            assert post(body, False) == 403
+
+        def ai():
+            status = visit("ai")
+            expect(page.locator('[data-native="r2d2"]')).to_be_disabled()
+            expect(page.locator("#native-state-r2d2")).to_have_text("Not bound")
+            return status
+
+        body = dict(target="local-llm", enabled=False,
+                    expected_revision=start["local-llm"]["revision"])
+        with serve(root, port, lab):
+            login()
+            visit("fabric")
+            expect(page.locator("#native-catalogue-details")).to_contain_text("ANP_READY=false")
+            assert cpu_diagnostics(ai()) == initial_cpu
+            for label in ("Context: 512", "threads: 1", "Pinned artifacts: verified at observation"):
+                expect(page.locator("#native-ai-details")).to_contain_text(label)
+            assert read() == start
+            old = change("local-llm", False)
+            frozen = read()
+            assert post(dict(target="local-llm", enabled=True, expected_revision=old), True) == 409
+            assert read() == frozen
+
+        # Only the panel child is restarted. The pinned owner runtime remains alive.
+        with serve(root, port, lab):
+            login()
+            ai()
+            assert read() == frozen
+            expect(page.locator("#native-state-local-llm")).to_have_text("Disabled")
+            change("local-llm", True)
+            visit("fabric")
+            old = change("endpoint", False)
+            frozen = read()
+            assert post(dict(target="endpoint", enabled=True, expected_revision=old), True) == 409
+            assert read() == frozen
+            ai()
+            expect(page.locator("#native-state-local-llm")).to_contain_text("Withheld")
+            visit("fabric")
+            change("endpoint", True)
+            page.reload()
+            ai()
+            final = read()
+            for k in CPU_TARGETS:
+                assert final[k] == start[k] | {"revision": start[k]["revision"] + 2}
+            assert not errors, errors
+            print("PASS CPU-only owner controls, panel restart and independent runtime readback")
+
     try:
+        if cpu_only:
+            cpu_browser()
+            return
         with serve(root, port, lab):
             page.goto(origin)
             body = dict(target="r2d2", enabled=not bound, expected_revision=start["r2d2"]["revision"])
@@ -416,7 +548,7 @@ def native_exercise(root, browser, port, lab, pid, bound):
 
 @contextmanager
 def runtime_fixture(options, root):
-    if options.native:
+    if options.native or options.cpu_only:
         lab = Path(os.environ["AMF_PLATFORM_LAB_ROOT"]).resolve(strict=True)
         assert lab.name.startswith("amf-platform-native.")
         assert (lab / "fixture-marker").read_text() == "AMF_PLATFORM_NATIVE_V1\n"
@@ -458,6 +590,7 @@ def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--native", action="store_true")
+    mode.add_argument("--cpu-only", action="store_true", help="external CPU-only startup lab")
     mode.add_argument("--stock", type=Path)
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zh-owner-ui-") as tmp, sync_playwright() as pw:
@@ -472,7 +605,7 @@ def main():
             try:
                 print("Chromium", browser.version)
                 if binary:
-                    native_exercise(root, browser, port, lab, pid, bound)
+                    native_exercise(root, browser, port, lab, pid, bound, cpu_only=options.cpu_only)
                 else:
                     exercise(root, browser, port)
             finally:

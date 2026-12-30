@@ -104,10 +104,18 @@ if [ "${AMF_PLATFORM_ACTUAL_AUTH_AI:-0}" = 1 ]; then platform_limit=285; fi
 unset AMF_PLATFORM_PANEL_CLI_SHA
 case "${AMF_PLATFORM_PANEL_BROWSER:-0}" in
     0) ;;
-    1)
+    1|cpu-only)
         [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] &&
-        [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] &&
         [ "${AMF_PLATFORM_EXTERNAL_CPU:-0}" = 1 ] || exit 2
+        if [ "$AMF_PLATFORM_PANEL_BROWSER" = cpu-only ]; then
+            [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 0 ] &&
+            [ "${AMF_PLATFORM_R2D2:-0}" = 0 ] &&
+            [ "${AMF_PLATFORM_STAGE_PREFS:-0}" = 0 ] &&
+            [ "${AMF_PLATFORM_EXTERNAL_CPU_CASE-allowed}" = allowed ] || exit 2
+            export AMF_PLATFORM_EXPLICIT_MODES=1
+        else
+            [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] || exit 2
+        fi
         python3 -c 'from playwright.sync_api import sync_playwright'
         timeout 180 cargo build "$@" --locked --offline --manifest-path "$root/../../components/mini-horizon/Cargo.toml" \
             --bin mini-horizon-local-pair --message-format=json > "$dir/owner-build.json"

@@ -380,9 +380,14 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         )
         .unwrap();
     drop(runtime);
-    let panel_browser = std::env::var("AMF_PLATFORM_PANEL_BROWSER").as_deref() == Ok("1");
+    let selector = std::env::var("AMF_PLATFORM_PANEL_BROWSER").unwrap_or_default();
+    let cpu_browser = selector == "cpu-only";
+    let panel_browser = cpu_browser || selector == "1";
     let socket = if panel_browser {
-        assert!(cpu_mode && metric_mode);
+        assert!(cpu_mode && metric_mode != cpu_browser);
+        if cpu_browser {
+            assert!(explicit_modes && !cfg!(feature = "r2d2-provider"));
+        }
         root.join("mini-horizon.sock")
     } else {
         root.join("external-platform.sock")
@@ -656,7 +661,7 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
             .env_clear()
             .args(["-k", "5", "90", "python3"])
             .arg(script)
-            .arg("--native")
+            .arg(if cpu_browser { "--cpu-only" } else { "--native" })
             .env("AMF_PLATFORM_LAB_ROOT", root)
             .env("AMF_PLATFORM_PANEL_PID", child.0.id().to_string())
             .env(
@@ -672,7 +677,15 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         assert!(child.0.try_wait().unwrap().is_none());
         let after = read();
         assert_eq!(after["anp_ready"], false);
-        for target in ["endpoint", "local-llm", "r2d2"] {
+        let targets: &[&str] = if cpu_browser {
+            assert_eq!(before["r2d2"]["bound"], false);
+            assert_eq!(after["r2d2"]["effective"], false);
+            assert_eq!(after["r2d2"], before["r2d2"]);
+            &["endpoint", "local-llm"]
+        } else {
+            &["endpoint", "local-llm", "r2d2"]
+        };
+        for &target in targets {
             assert_eq!(after[target]["bound"], true);
             assert_eq!(after[target]["effective"], true);
             assert_eq!(
@@ -680,7 +693,11 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
                 before[target]["revision"].as_u64().unwrap() + 2
             );
         }
-        println!("NATIVE-OWNER-BROWSER-PASS three independently verified revision pairs");
+        if cpu_browser {
+            println!("CPU-OWNER-BROWSER-PASS endpoint and CPU revision pairs, R2D2 unchanged");
+        } else {
+            println!("NATIVE-OWNER-BROWSER-PASS three independently verified revision pairs");
+        }
     }
     let logout = owner(
         &socket,
