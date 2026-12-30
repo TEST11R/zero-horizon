@@ -37,6 +37,13 @@ DBUS_RELOAD = (
 )
 
 
+# End at the argv delimiter. Execution timestamps and PID vary per start.
+DOCKER_START = (
+    "{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// "
+    "--containerd=/run/containerd/containerd.sock ; ignore_errors="
+)
+
+
 def systemctl(*args):
     return subprocess.run(["/usr/bin/systemctl", "--system", "--no-pager", *args],
                           capture_output=True, text=True, check=True, timeout=20).stdout
@@ -87,6 +94,10 @@ def references(block):
         if props["Id"] == "dbus.service" and key == "ExecReload" and value == DBUS_RELOAD:
             # Keep both executable references in the normal path scanner.
             value = value.replace(" / ", " ", 1)
+        if (props["Id"] == "docker.service" and key == "ExecStart"
+                and value.startswith(DOCKER_START) and value.endswith(" }")):
+            # Socket activation only. Scan both binaries, the socket and all remaining metadata.
+            value = value.replace(" fd:// ", " ", 1)
         for match in re.finditer(r"""(?:^|[\s=:"'@+!-])(/[^\s;}"':,]*)""", value):
             yield match.group(1)
 

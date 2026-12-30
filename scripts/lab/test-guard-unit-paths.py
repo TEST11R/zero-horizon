@@ -82,6 +82,32 @@ ReadOnlyPaths="""
                 guard["check"](["/var/tmp/disposable/target"],
                                list(guard["references"](block.replace(old, new, 1))))
 
+    def test_docker_socket_activation(self):
+        start = ("{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// "
+                 "--containerd=/run/containerd/containerd.sock ; ignore_errors=no ; "
+                 "start_time=[n/a] ; stop_time=[n/a] ; pid=321 ; code=(null) ; status=0/0 }")
+        fields = dict.fromkeys(guard["CORE"], "")
+        fields.update(Id="docker.service", ActiveState="active", SubState="running",
+                      MainPID="321", ExecStart=start)
+        block = "\n".join(f"{k}={v}" for k, v in fields.items())
+        refs = list(guard["references"](block))
+        safe = ["/var/tmp/disposable/target"]
+        guard["check"](safe, refs)
+        for path in ("/usr/bin/dockerd", "/run/containerd/containerd.sock"):
+            self.assertIn(path, refs)
+            with self.assertRaises(ValueError):
+                guard["check"]([path], refs)
+        for old, new in (("docker.service", "other.service"),
+                         ("ExecStart=", "ExecStart={ path=/other ; }\nExecReload="),
+                         ("path=/usr/bin/dockerd", "path=/other"),
+                         ("argv[]=/usr/bin/dockerd", "argv[]=/other"),
+                         ("-H fd://", "-H tcp://"), ("fd://", "//"),
+                         ("fd://", "fd:// --extra"), ("containerd.sock", "other.sock"),
+                         ("ReadWritePaths=", "ReadWritePaths=//"),
+                         ("ReadWritePaths=", "ReadWritePaths=/")):
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                guard["check"](safe, list(guard["references"](block.replace(old, new, 1))))
+
     def test_owner_exclusions(self):
         # Lexical fixture only. Do not resolve or inspect installed paths.
         from unittest.mock import patch
