@@ -9,6 +9,7 @@ AI work, NOT RELEASE, not independently reviewed by a human specialist. Owner de
 ## How to read this document
 
 - **Owner design** means the owner said it in the design conversation or in instructions to Grok. These are the authority.
+- **Owner decision 2026-12-31** means the owner decided this on 2026-12-31. These decisions override earlier statements on the same subject and are listed together in section 7.3.
 - **Existing code** means the field or rule exists in the Terminal V4 code at the commit above.
 - **Proposed** means Grok's design suggestion to make the owner's model storable. A developer may change it, but should not treat it as an owner decision.
 - **TBD** means the owner has not decided. Do not fill a TBD with a guessed value.
@@ -61,7 +62,12 @@ TERMINAL V4 (client app of Zero Horizon)
 │   ├── USER ACCOUNTS (shared Zero App Client layer; accounts come first)
 │   │   ├── Account
 │   │   │   ├── Account Type: Human | AI
-│   │   │   ├── Membership Type: Subscription | Purchases
+│   │   │   ├── Membership Type: Subscription | Purchases (the way a user holds a membership level; billing TBD)
+│   │   │   ├── Membership Level (gates Ship creation and inventory limit):
+│   │   │   │   ├── Lvl 1 (basic) = Spectator, no Ship, cannot create a Ship, no cloud storage, no server slots
+│   │   │   │   ├── Lvl 2         = can create a Ship, up to 10 server slots, 1 GB cloud storage
+│   │   │   │   ├── Lvl 3         = up to 50 servers, 10 GB cloud storage
+│   │   │   │   └── Lvl 4         = 100+ servers, cloud storage TBD
 │   │   │   ├── Login / credentials                      (TBD: login method)
 │   │   │   └── Profile                                  (TBD: fields)
 │   │   ├── Account Role (derived from Ships):
@@ -72,28 +78,32 @@ TERMINAL V4 (client app of Zero Horizon)
 │   │
 │   ├── SHIPS (starter sub-domain)
 │   │   ├── Ship
-│   │   │   ├── Ship Type (decided by loaded inventory):
-│   │   │   │   ├── Water Boat     = at least 1 server
-│   │   │   │   ├── Orbital Ship   = threshold TBD
-│   │   │   │   ├── Space Ship     = threshold TBD
-│   │   │   │   └── Intergalactic  = 100+ inventory
+│   │   │   ├── Ship Type (by server count; whether rented servers count is TBD):
+│   │   │   │   ├── Water Boat     = 1–24 servers
+│   │   │   │   ├── Orbital Ship   = 25–49 servers
+│   │   │   │   ├── Space Ship     = 50–99 servers
+│   │   │   │   └── Intergalactic  = 100+ servers
 │   │   │   ├── Ship roles it can perform: Buyer | Seller | both
 │   │   │   ├── Ship Storefront (a Ship is also a storefront on Terminal)
-│   │   │   ├── Commercial Tier: Base/Local | Standard | Level 3/Pro
+│   │   │   ├── Limits: server slots and cloud storage from the Master's membership level
 │   │   │   └── Operating mode (existing code): Ready | Locked | Maintenance
 │   │   ├── Membership (Account + Ship + rank)
-│   │   │   ├── Rank: Master | Crew
+│   │   │   ├── Rank: Master (exactly one per Ship) | Crew
 │   │   │   ├── Pilot kind: Human | AI agent
 │   │   │   └── Invitation / assignment by the Master (registrar Human or AI)
 │   │   └── Bridge (Ship dashboard)
 │   │       └── Ship overview, members, inventory summary, rented resources
 │   │
 │   ├── SERVERS / INVENTORY
+│   │   ├── Inventory Type Registry (extendable; not a closed list)
+│   │   │   ├── Seed entries: Bare metal, Virtual, Desktop
+│   │   │   └── Admin-added entries
 │   │   ├── Inventory Item
-│   │   │   ├── Inventory Type: Server (other enrollable types: owner asked, TBD)
-│   │   │   │   └── Server classification: Bare metal | VPS | ... (owner wrote "such as"; rest TBD)
+│   │   │   ├── Inventory Type: reference to one entry in the Inventory Type Registry
 │   │   │   ├── Enrolled Privilege: Root | Non-root
-│   │   │   ├── Network: CGNAT | Port forwarding | ... (owner wrote "etc"; rest TBD)
+│   │   │   ├── Network: CGNAT (dynamic IP) | Dedicated IP (preferred by buyers)
+│   │   │   ├── Reachability: port forwarding (attribute only, not a network type)
+│   │   │   ├── Slot check: limited by the Master's membership level
 │   │   │   ├── Custom Fields (extensible, for later additions)
 │   │   │   ├── Server details and telemetry (existing code)
 │   │   │   ├── Groups and labels (existing code)
@@ -120,9 +130,11 @@ TERMINAL V4 (client app of Zero Horizon)
 │   ├── TERMINAL (Marketplace for servers)
 │   │   ├── Listings (mixed from Ship storefronts and Hangers)
 │   │   │   ├── Hourly listing (from a Ship's enrolled inventory; enrollment-based; no KYC)
-│   │   │   └── Monthly listing (from a Hanger; hosting companies; OS/cPanel activation)
+│   │   │   ├── Monthly listing (from a Hanger; hosting companies; OS/cPanel activation)
+│   │   │   └── Listing and search preference: inventory type, network (CGNAT or Dedicated IP)
 │   │   ├── Ship Storefront (seller Ship)
-│   │   ├── Hanger (seller's shop, monthly deals)
+│   │   ├── Hanger Application: submitted | under_review | approved | rejected
+│   │   ├── Hanger (seller's shop, monthly deals; created only after an Admin approves the application)
 │   │   │   ├── Seller eligibility: KYC | accepted seller Terms & Conditions
 │   │   │   ├── Hanger catalog / monthly offers
 │   │   │   └── Seller panel API connection (OS install / cPanel activation without leaving the site)
@@ -162,7 +174,8 @@ TERMINAL V4 (client app of Zero Horizon)
     ├── Admin operators and Admin grants
     ├── Account administration: ban users, unban (owner design)
     ├── Ship directory and Pilot-to-Ship index
-    ├── Seller approvals: Hanger KYC / seller T&C review
+    ├── Seller approvals: manual review of Hanger Applications (KYC / seller T&C), with Admin approval audit
+    ├── Inventory Type Registry management: add entries to the seed entries
     ├── Marketplace moderation: listings, fraud signals, verification
     ├── Disputes
     ├── Settlement approval and payouts
@@ -177,28 +190,30 @@ flowchart TD
 
     UP --> ACC["User Accounts"]
     ACC --> AT["Account Type: Human / AI"]
-    ACC --> MT["Membership Type: Subscription / Purchases"]
+    ACC --> MT["Membership: Subscription / Purchases"]
+    MT --> LV["Membership Level 1 / 2 / 3 / 4<br/>gates Ship creation, server slots, cloud storage"]
     ACC --> AR["Roles: Spectator / Crew / Master"]
 
     UP --> SH["Ships"]
     SH --> ST["Ship Types: Water Boat / Orbital / Space Ship / Intergalactic"]
-    SH --> MEM["Memberships: Master / Crew"]
+    SH --> MEM["Memberships: exactly one Master / Crew"]
     SH --> BR["Bridge: Ship dashboard"]
 
     UP --> INV["Servers / Inventory"]
-    INV --> IT["Server: Bare metal / VPS"]
+    INV --> IT["Inventory Type Registry<br/>seeds: Bare metal / Virtual / Desktop<br/>plus Admin-added entries"]
     INV --> PR["Privilege: Root / Non-root"]
-    INV --> NW["Network: CGNAT / Port forwarding"]
+    INV --> NW["Network: CGNAT (dynamic IP) / Dedicated IP<br/>Reachability: port forwarding"]
     INV --> CF["Custom fields"]
     INV --> EN["Enrollment: ID, device ID, IP"]
     INV --> RT["Ratings, audits, rental history"]
     EN --> DEV["Permanent device identity and abuse history"]
 
     UP --> TM["Terminal: Marketplace"]
-    TM --> LS["Listings: hourly / monthly"]
+    TM --> LS["Listings: hourly / monthly<br/>search preference: inventory type, network"]
     TM --> SF["Ship storefronts"]
     TM --> HG["Hangers: monthly deals"]
-    HG --> KYC["Seller eligibility: KYC / seller T&C"]
+    HG --> HA["Hanger Application: submitted / under_review / approved / rejected"]
+    HA --> KYC["Seller eligibility: KYC / seller T&C"]
     TM --> OR["Quotes, orders, rentals"]
     TM --> PO["Settlement and payouts"]
 
@@ -239,7 +254,8 @@ There is no global user account in the current code (see section 7). This entity
 |---|---|---|---|---|---|
 | account_id | UUID | R | Stable account identity. | Proposed | Ship |
 | account_type | enum: Human, AI | R | Owner: "User Account Type - AI, Human". | Owner design | Ship |
-| membership_type | enum: Subscription, Purchases | R | Owner: "User Account Membership Type (Subscription/Purchases)". Exact meaning of each value TBD. | Owner design | Sensitive |
+| membership_type | enum: Subscription, Purchases | R | The way a user holds a membership level. Billing mechanics TBD. | Owner decision 2026-12-31 | Sensitive |
+| membership_level | enum: Lvl 1, Lvl 2, Lvl 3, Lvl 4 | R | Determines whether the user can create a Ship, the server slots and the cloud storage (see 3.20). | Owner decision 2026-12-31 | Sensitive |
 | display_name | text | O | Profile name. | Proposed | Public |
 | login_identity | text | R | Email, username or other login. Method TBD. | Proposed | Sensitive |
 | credential_ref | UUID | R | Reference to login secret (password hash, key). Never stored in plain form. | Proposed | Critical |
@@ -263,13 +279,13 @@ The role is derived from Membership rows, not stored as a single fixed value, be
 |---|---|---|---|---|---|
 | ship_id | UUID | R | Ship identity. | Existing code (`ship_id`) | Ship |
 | name | text | R | Ship name. | Proposed | Public (if storefront) |
-| owner_account_id | UUID | R | The Master who created the Ship. | Owner design | Ship |
-| ship_type | enum: Water Boat, Orbital Ship, Space Ship, Intergalactic | R | Decided by loaded inventory. Water Boat = at least 1 server. Intergalactic = 100+ inventory. Orbital and Space Ship thresholds TBD. | Owner design | Public |
-| loaded_inventory_count | integer | R | Count used to decide ship_type. Whether rented items count is TBD. | Owner design + Proposed | Ship |
+| owner_account_id | UUID | R | The single Master who created the Ship. Creating a Ship requires Lvl 2 or higher on this account. | Owner decision 2026-12-31 | Ship |
+| ship_type | enum: Water Boat, Orbital Ship, Space Ship, Intergalactic | R | Decided by server count: Water Boat 1–24, Orbital Ship 25–49, Space Ship 50–99, Intergalactic 100+. | Owner decision 2026-12-31 | Public |
+| loaded_inventory_count | integer | R | Server count used to decide ship_type. Whether rented servers count is TBD. | Owner decision 2026-12-31 | Ship |
 | can_buy | boolean | R | Ship acts as buyer. | Owner design (Buyer/Seller are roles a Ship performs) | Ship |
 | can_sell | boolean | R | Ship acts as seller and has a storefront. | Owner design | Ship |
 | storefront_enabled | boolean | R | Whether the Ship storefront is visible on Terminal. | Proposed | Public |
-| plan_tier | enum | R | Commercial tier (see 3.20). | Existing code | Ship |
+| master_membership_level | reference to User Account membership level | R | Derived; not a separate Ship tier. The Ship's server slots and cloud storage come from its Master's membership level (see 3.20). | Owner decision 2026-12-31 | Ship |
 | active | boolean | R | Directory flag. | Existing code (`ShipDirectory.active`) | Ship |
 | provider | boolean | R | Directory flag: Ship is a provider. | Existing code (`ShipDirectory.provider`) | Ship |
 
@@ -280,13 +296,13 @@ The role is derived from Membership rows, not stored as a single fixed value, be
 | id | UUID | R | Membership identity. | Existing code | Ship |
 | user_id / account_id | UUID | R | The account (today a Pilot UUID with no account record). | Existing code | Ship |
 | ship_id | UUID | R | The Ship. | Existing code | Ship |
-| role | enum: Master, Crew | R | Rank in this Ship. | Existing code + Owner design | Ship |
+| role | enum: Master, Crew | R | Rank in this Ship. Exactly one Master per Ship; all other members are Crew. | Owner decision 2026-12-31 + Existing code | Ship |
 | pilot_kind | enum: Human, AiAgent | R | Human or AI pilot. | Existing code | Ship |
 | active | boolean | R | Membership active. | Existing code | Ship |
 | revision | u64 | R | Change counter. | Existing code | Ship |
 | assigned_by | UUID | O | Registrar (Master, Human or AI) who invited or assigned the account. | Owner design (registrar) + Proposed | Ship |
 
-Rule in existing code: each Ship has exactly one active Master (`arcum-domain/src/ship.rs`, `masters != 1` is rejected). Whether several Masters are allowed is an open owner decision.
+Rule (Owner decision 2026-12-31): a Ship has exactly one Master, plus Crew. This matches the existing code (`arcum-domain/src/ship.rs`, `masters != 1` is rejected).
 
 ### 3.5 Invitation / Assignment
 
@@ -298,7 +314,7 @@ Owner model: a user first has an account; then a registrar (Human or AI) invites
 | ship_id | UUID | R | Target Ship. | Proposed | Ship |
 | invited_account_id | UUID | R | Existing account being invited or assigned. | Owner design | Sensitive |
 | invited_by_account_id | UUID | R | Registrar. | Owner design | Ship |
-| rank | enum: Crew (Master TBD) | R | Rank offered. | Owner design | Ship |
+| rank | Crew | R | Invitations and assignments add Crew. They never add a second Master. | Owner decision 2026-12-31 | Ship |
 | state | enum: pending, accepted, declined, expired, revoked | R | Lifecycle. | Proposed | Ship |
 | expires_at | timestamp | O | Expiry. Duration TBD. | Proposed | Ship |
 
@@ -310,16 +326,32 @@ Owner model: a user first has an account; then a registrar (Human or AI) invites
 | ship_id | UUID | R | Owning Ship (or buyer Ship while rented). | Existing code | Ship |
 | resource_type | text + version | R | Existing code uses type id `"server"`. | Existing code | Ship |
 | name | text | R | Display name. | Existing code | Ship |
-| inventory_type | enum: Server | R | Owner named Servers and asked what others could be enrolled. Other types TBD. | Owner design | Public (if listed) |
-| server_class | enum: Bare metal, VPS, ... | R | Owner: "classifications such as Baremetal". Full list TBD. | Owner design | Public (if listed) |
+| inventory_type_id | UUID reference to Inventory Type Registry | R | One registry entry. Not a hardcoded closed enum. | Owner decision 2026-12-31 | Public (if listed) |
 | enrolled_privilege | enum: Root, Non-root | R | Privilege the enrollment has on the server. | Owner design | Ship |
-| network_type | enum: CGNAT, Port forwarding, ... | R | Owner: "CGNAT, Or Port forwarding etc". Full list TBD. | Owner design | Public (if listed) |
+| network_type | enum: CGNAT, Dedicated IP | R | CGNAT means a dynamic IP address. Dedicated IP is preferred by buyers. Shown on listings and used as a search preference. | Owner decision 2026-12-31 | Public (if listed) |
+| port_forwarding | boolean | O | Reachability attribute: whether the server is reachable through port forwarding. The earlier version of this spec listed port forwarding as a network type; it is kept only as this reachability attribute. | Owner decision 2026-12-31 | Public (if listed) |
 | origin | enum: enrolled, rented_hourly, leased_monthly | R | How the item came into this Ship's inventory. | Owner design (rented resources are added to buyer inventory) + Proposed | Ship |
 | listed_on_terminal | boolean | R | Default **false**. The Master decides whether the item goes to Terminal. | Owner design | Ship |
 | custom_fields | list of Custom Field values | O | Owner: "additional custom field+ for later". | Owner design | Ship |
 | revision | u64 | R | Change counter. | Existing code | Ship |
 | os_name, os_version, architecture, cpu_count, ram_bytes | text / integer | O | Server details reported by the agent. | Existing code (`ServerDetails`) | Ship |
 | host_identity | 32 bytes | O | Agent host identity. | Existing code (`ServerDetails.host_identity`) | Sensitive |
+
+Adding an inventory item is limited by the membership level of the Ship's Master: Lvl 1 has no server slots, Lvl 2 up to 10, Lvl 3 up to 50, Lvl 4 100+ (Owner decision 2026-12-31).
+
+### 3.6a Inventory Type Registry
+
+Owner decision 2026-12-31: inventory types are an extendable registry. The proposed model has no hardcoded closed enum for them. The registry starts with seed entries, and an Admin can add more entries.
+
+| Field | Type | Req | Description | Source | Class |
+|---|---|---|---|---|---|
+| inventory_type_id | UUID | R | Stable registry entry identity. | Proposed | Public |
+| name | text | R | Display name. Seed entries: **Bare metal**, **Virtual**, **Desktop**. | Owner decision 2026-12-31 | Public |
+| description | text | O | Explanation shown to users. | Proposed | Public |
+| is_seed | boolean | R | True for the three seed entries; false for entries added by an Admin. | Owner decision 2026-12-31 | Public |
+| created_by | UUID | O | Admin who added the entry. | Proposed | Sensitive |
+| active | boolean | R | Whether the entry can be chosen for new inventory items. | Proposed | Public |
+| created_at | timestamp | R | Time the entry was created. | Proposed | Public |
 
 ### 3.7 Custom Field
 
@@ -429,9 +461,22 @@ Existing code has `Verification` (provider, resource, verifier, reviewer, passed
 | currency | 3 letters | R | Currency. | Existing code | Public |
 | unit_price | integer (minor units) | R | Price per hour or per month. | Existing code | Public |
 | capacity | integer | R | Available units. | Existing code | Public |
+| inventory_type_id | UUID reference to Inventory Type Registry | R | Inventory type shown on the listing and available as a search filter. | Owner decision 2026-12-31 | Public |
+| network_type | enum: CGNAT, Dedicated IP | R | Network shown on the listing and available as a buyer search preference. Dedicated IP is preferred by buyers. | Owner decision 2026-12-31 | Public |
+| port_forwarding | boolean | O | Reachability attribute shown on the listing, copied from the inventory item. | Owner decision 2026-12-31 | Public |
 | terms_version | integer | R | Terms version accepted with this listing. | Owner design (owner decides terms) + Proposed | Public |
 | active | boolean | R | Listed or not. | Existing code | Public |
 | verified_until | timestamp | O | Verification validity. | Existing code | Public |
+
+### 3.14a Terminal Search Preferences
+
+Owner decision 2026-12-31: network type is shown on the listing and offered as a search preference. Buyers prefer Dedicated IP. These are search inputs; this spec does not require storing them.
+
+| Field | Type | Req | Description | Source | Class |
+|---|---|---|---|---|---|
+| preferred_network_type | enum: CGNAT, Dedicated IP | O | Buyer preference or filter. Empty means either network. | Owner decision 2026-12-31 | Sensitive |
+| inventory_type_ids | list of UUID references to Inventory Type Registry | O | Filter by registry entries. | Proposed | Sensitive |
+| port_forwarding | boolean | O | Optional reachability filter, separate from network type. | Proposed | Sensitive |
 
 ### 3.15 Ship Storefront
 
@@ -442,15 +487,44 @@ Existing code has `Verification` (provider, resource, verifier, reviewer, passed
 | listings | list of listing_id | R | Hourly listings the Master chose to publish. | Owner design | Public |
 | rating_summary | struct | O | Public rating summary. | Proposed | Public |
 
+### 3.15a Hanger Application
+
+Owner decision 2026-12-31: a seller submits an application, and an Admin reviews and approves it manually. The Hanger is created only after approval.
+
+| Field | Type | Req | Description | Source | Class |
+|---|---|---|---|---|---|
+| application_id | UUID | R | Application identity. | Proposed | Sensitive |
+| applicant_account_id | UUID | R | Seller account submitting the application. | Owner decision 2026-12-31 | Sensitive |
+| proposed_shop_name | text | R | Shop name for the Hanger to be created. | Proposed | Sensitive |
+| eligibility_id | UUID | R | KYC or accepted seller T&C record (see 3.17). | Owner design | Critical |
+| status | enum: submitted, under_review, approved, rejected | R | submitted → under_review → approved or rejected. No Hanger exists before approved. | Owner decision 2026-12-31 | Sensitive |
+| submitted_at | timestamp | R | Submission time. | Proposed | Sensitive |
+| created_hanger_id | UUID | O | Set only after approval, to the one Hanger created from this application. | Owner decision 2026-12-31 | Sensitive |
+
+### 3.15b Hanger Approval Audit
+
+| Field | Type | Req | Description | Source | Class |
+|---|---|---|---|---|---|
+| audit_id | UUID | R | Audit identity. | Proposed | Sensitive |
+| application_id | UUID | R | The reviewed application. | Owner decision 2026-12-31 | Sensitive |
+| admin_account_id | UUID | R | Admin who started the review or made the decision. | Owner decision 2026-12-31 | Sensitive |
+| previous_status, new_status | enum: submitted, under_review, approved, rejected | R | Recorded transition. | Owner decision 2026-12-31 | Sensitive |
+| decided_at | timestamp | R | Time of the action. | Proposed | Sensitive |
+| note | text | O | Review or rejection note. | Proposed | Sensitive |
+| created_hanger_id | UUID | O | Hanger created by an approval. | Proposed | Sensitive |
+
 ### 3.16 Hanger (seller's shop)
+
+A Hanger is created only after an Admin approves its Hanger Application (Owner decision 2026-12-31).
 
 | Field | Type | Req | Description | Source | Class |
 |---|---|---|---|---|---|
 | hanger_id | UUID | R | Hanger identity. | Owner design | Public |
 | owner_account_id | UUID | R | Seller account (for example a hosting company). | Owner design | Sensitive |
 | shop_name | text | R | Shop name. | Owner design | Public |
-| eligibility | enum: KYC, seller_T&C_accepted | R | Only KYC-verified or seller-T&C-accepting sellers may create a Hanger and list. | Owner design | Sensitive |
-| eligibility_status | enum: pending, approved, rejected | R | Admin approval. | Proposed | Sensitive |
+| eligibility | enum: KYC, seller_T&C_accepted | R | Only KYC-verified or seller-T&C-accepting sellers may have a Hanger and list, and only after manual Admin approval. | Owner design | Sensitive |
+| application_id | UUID | R | The approved Hanger Application that created this Hanger. One Hanger per approved application. | Owner decision 2026-12-31 | Sensitive |
+| approval_audit_id | UUID | R | Admin approval audit record. | Owner decision 2026-12-31 | Sensitive |
 | seller_terms_version | integer | R | Seller T&C version accepted. | Owner design | Sensitive |
 | panel_api_connector_ref | UUID | O | Connection to the seller's panel API for OS install / cPanel activation. | Owner design | Critical |
 | payout_details_ref | UUID | O | Where payouts go. | Proposed | Critical |
@@ -463,7 +537,7 @@ Existing code has `Verification` (provider, resource, verifier, reviewer, passed
 | eligibility_id | UUID | R | Record identity. | Proposed | Critical |
 | account_id | UUID | R | Seller. | Owner design | Critical |
 | method | enum: KYC, seller_T&C_accepted | R | Owner's two options. | Owner design | Sensitive |
-| kyc_documents_ref | UUID | O | KYC evidence in Vault. Required documents TBD. | Proposed | Critical |
+| kyc_documents_ref | UUID | O | KYC evidence in Vault. Required documents TBD (Owner decision 2026-12-31: KYC document and country rules stay TBD). | Proposed | Critical |
 | jurisdiction | text | O | Country rules TBD. Owner noted KYC may be dropped where a country requires it for hourly rental. | Owner design | Sensitive |
 | reviewed_by | UUID | O | Admin reviewer. | Proposed | Sensitive |
 | status | enum: pending, approved, rejected, revoked | R | Lifecycle. | Proposed | Sensitive |
@@ -505,18 +579,36 @@ Hourly rental is enrollment-based and does not need KYC (owner design).
 | terms.commission, refund rules | TBD | O | Owner decides; values TBD. | Owner design | Public |
 | ledger accounts | enum | R | CustomerFunds, ProviderPayable, PlatformRevenue, RefundClearing, ProcessorClearing, DisputeHold. | Existing code (`finance.rs`) | Critical |
 
-### 3.20 Commercial Tier (per Ship)
+### 3.20 Membership Level (per User Account)
+
+Owner decision 2026-12-31: membership levels replace the earlier Base/Local, Standard and Level 3/Pro tiers. A user holds a level through **Membership Type** Subscription or Purchases. Billing mechanics are TBD.
+
+| Level | Ship ability | Server slots | Cloud storage | Ship types reachable within this server limit | Source |
+|---|---|---|---|---|---|
+| **Lvl 1 (basic)** | Spectator; no Ship; cannot create a Ship | 0 | None | None | Owner decision 2026-12-31 |
+| **Lvl 2** | Can create a Ship | Up to 10 | 1 GB | Water Boat | Owner decision 2026-12-31 |
+| **Lvl 3** | Can create a Ship | Up to 50 | 10 GB | Water Boat, Orbital Ship, Space Ship (at 50 servers) | Owner decision 2026-12-31 |
+| **Lvl 4** | Can create a Ship | 100+ | TBD | Water Boat, Orbital Ship, Space Ship, Intergalactic | Owner decision 2026-12-31 |
+
+The Ship-type column is derived from the server counts. Ship type and membership level remain separate fields.
+
+Enforcement (Owner decision 2026-12-31):
+1. **Create a Ship:** allowed only for Lvl 2, Lvl 3 or Lvl 4. A Lvl 1 account is a Spectator and is refused.
+2. **Add or enroll inventory:** the server slots available to a Ship come from the membership level of its Master. Adding a server beyond that limit is refused.
+3. **Cloud storage:** the quota comes from the same membership level.
 
 | Field | Type | Req | Description | Source | Class |
 |---|---|---|---|---|---|
-| ship_id | UUID | R | Ship. | Existing code | Ship |
-| plan_tier | enum: BaseLocal, Standard10G, Level3Pro50G | R | Base/Local: 0 GB cloud storage, local executor. Standard: 10 GB + 10 inventory. Level 3/Pro: 50 GB + 50 inventory + backend executors via Arcum Horizon. | Owner design + Existing code | Ship |
-| inventory_limit | u32 | R | Code defaults: Base 5, Standard 10, Level 3/Pro 50. Base inventory limit not stated by owner: TBD. | Existing code | Ship |
-| cloud_storage_quota_bytes, cloud_storage_used_bytes | u64 | R | Storage quota and use. | Existing code | Ship |
-| executor_mode_allowed | enum: LocalDirect, Level3BackendExecutor | R | Executor. | Existing code | Ship |
-| connector_request_limit_monthly, ai_token_limit_monthly | u64 | R | AI limits. | Existing code | Ship |
+| account_id | UUID | R | User account that holds the level. | Owner decision 2026-12-31 | Sensitive |
+| level | enum: Lvl 1, Lvl 2, Lvl 3, Lvl 4 | R | Current level. | Owner decision 2026-12-31 | Sensitive |
+| membership_type | enum: Subscription, Purchases | R | The way the user holds the level. | Owner decision 2026-12-31 | Sensitive |
+| can_create_ship | boolean | R | Derived: false for Lvl 1, true for Lvl 2–4. | Owner decision 2026-12-31 | Sensitive |
+| server_slot_limit | derived | R | Derived from level: 0, 10, 50, 100+. | Owner decision 2026-12-31 | Sensitive |
+| cloud_storage_quota_bytes | u64 | R | Derived from level: none, 1 GB, 10 GB, Lvl 4 TBD. | Owner decision 2026-12-31 | Sensitive |
+| server_slots_used, cloud_storage_used_bytes | integer | R | Current use. | Proposed | Sensitive |
+| billing_ref | UUID | O | Link to billing records. Billing mechanics TBD. | Owner decision 2026-12-31 | Critical |
 
-Relation between commercial tiers and Ship types (Water Boat ... Intergalactic) is TBD.
+**Gap:** the current code's `ShipEntitlements` tiers (`arcum-domain/src/entitlements.rs`: `BaseLocal` 5 inventory items, `Standard10G` 10, `Level3Pro50G` 50) are stored per Ship and must be migrated to these account-level membership levels. The current code also stores executor mode and AI limits per tier; this decision does not specify how those settings map to the new levels.
 
 ### 3.21 Connector (AI operator attached to a Ship)
 
@@ -602,7 +694,9 @@ Owner clarification (2026-12-31): when something like Grok, ChatGPT, Gemini or a
 | PilotShipMembership | struct | R | Admin copy of pilot-to-Ship links: pilot_id, pilot_kind, ship_id, rank, active. | Existing code | Sensitive |
 | Fraud Signal | struct | R | observer, subject, allocation, rule_version, evidence; with review, decision and appeal. | Existing code | Sensitive |
 | Dispute | struct | R | claimant, respondent, invoice, contested amount, evidence, state (Open, UnderReview, Upheld, Dismissed, Appealed, Resolved). | Existing code | Sensitive |
-| Seller approval | record | R | Hanger eligibility review. | Owner design + Proposed | Critical |
+| Hanger Application | record | R | Manual Admin review. Fields in 3.15a. | Owner decision 2026-12-31 | Sensitive |
+| Hanger Approval Audit | record | R | Records every Admin review and decision. Fields in 3.15b. | Owner decision 2026-12-31 | Sensitive |
+| Inventory Type Registry management | action | R | Admin adds inventory types to the seed entries. Fields in 3.6a. | Owner decision 2026-12-31 | Public |
 | Moderation action on listing | record | O | Remove or hide a listing. Rules TBD. | Proposed | Sensitive |
 
 ---
@@ -615,9 +709,11 @@ erDiagram
     SHIP ||--o{ MEMBERSHIP : "has"
     USER_ACCOUNT ||--o{ INVITATION : "receives"
     SHIP ||--o{ INVITATION : "issues"
-    USER_ACCOUNT ||--o{ SHIP : "creates as Master"
-    SHIP ||--|| COMMERCIAL_TIER : "has"
-    SHIP ||--o{ INVENTORY_ITEM : "holds"
+    USER_ACCOUNT ||--|| ACCOUNT_MEMBERSHIP_LEVEL : "holds through Subscription or Purchases"
+    USER_ACCOUNT ||--o{ SHIP : "only Master of each; creates from Lvl 2"
+    SHIP ||--o{ INVENTORY_ITEM : "holds within Master level limit"
+    INVENTORY_TYPE_REGISTRY ||--o{ INVENTORY_ITEM : "classifies"
+    INVENTORY_TYPE_REGISTRY ||--o{ LISTING : "shown and searched on listings"
     INVENTORY_ITEM ||--o{ CUSTOM_FIELD_VALUE : "has"
     INVENTORY_ITEM ||--o{ ENROLLMENT : "enrolled by"
     ENROLLMENT }o--|| DEVICE_IDENTITY : "records permanently"
@@ -626,7 +722,12 @@ erDiagram
     DEVICE_IDENTITY ||--o{ RENTAL_HISTORY : "keeps across re-enrollment"
     INVENTORY_ITEM ||--o{ INVENTORY_AUDIT : "audited by"
     SHIP ||--o| SHIP_STOREFRONT : "may present"
-    USER_ACCOUNT ||--o{ HANGER : "owns if eligible"
+    USER_ACCOUNT ||--o{ HANGER_APPLICATION : "submits"
+    HANGER_APPLICATION }o--|| SELLER_ELIGIBILITY : "requires"
+    HANGER_APPLICATION ||--o| HANGER : "creates only after approval"
+    HANGER_APPLICATION ||--o{ HANGER_APPROVAL_AUDIT : "reviewed in"
+    ADMIN_GRANT ||--o{ HANGER_APPROVAL_AUDIT : "authorizes Admin review"
+    USER_ACCOUNT ||--o{ HANGER : "owns after approval"
     HANGER ||--|| SELLER_ELIGIBILITY : "requires"
     SHIP_STOREFRONT ||--o{ LISTING : "publishes hourly"
     HANGER ||--o{ LISTING : "publishes monthly"
@@ -667,7 +768,11 @@ flowchart TD
     A["Person or AI registers"] --> B["User Account created<br/>Type: Human or AI"]
     B --> C{"Has a Ship?"}
     C -- "No" --> D["Spectator"]
-    D -- "Creates a Ship" --> E["Master (owner of that Ship)"]
+    D --> L{"Membership level<br/>held by Subscription or Purchases"}
+    L -- "Lvl 1 (basic)" --> L1["Cannot create a Ship<br/>no cloud storage, no server slots"]
+    L -- "Lvl 2, 3 or 4" --> E0["May create a Ship"]
+    E0 -- "Creates a Ship" --> E["The one Master (owner of that Ship)"]
+    E --> E1["Ship limits follow Master's level<br/>Lvl 2: 10 servers, 1 GB<br/>Lvl 3: 50 servers, 10 GB<br/>Lvl 4: 100+ servers, storage TBD"]
     D -- "Invited or assigned by a registrar<br/>(Human or AI Master)" --> F["Accepts"]
     F --> G["Crew (pilot assigned to the Ship)"]
     E --> H["Same account can also be Crew in another Ship"]
@@ -677,19 +782,24 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["Master creates enrollment token"] --> B["Server agent enrolls"]
+    S{"Master's membership level<br/>has a free server slot?"}
+    S -- "No" --> X["Enrollment refused<br/>inventory limit reached"]
+    S -- "Yes" --> A["Master creates enrollment token<br/>and chooses inventory type from registry"]
+    A --> B["Server agent enrolls"]
     B --> C["Enrollment ID created<br/>Device ID and IP stored permanently"]
     C --> D{"Device known before?"}
     D -- "Yes" --> E["Link to permanent device identity<br/>show previous rating and abuse history"]
     D -- "No" --> F["Create permanent device identity"]
     E --> G["Inventory item in Ship<br/>NOT listed by default"]
     F --> G
-    G --> H{"Master decides to list on Terminal?"}
+    G --> T["Update Ship type by server count<br/>1–24 Water Boat, 25–49 Orbital<br/>50–99 Space Ship, 100+ Intergalactic"]
+    T --> H{"Master decides to list on Terminal?"}
     H -- "No" --> I["Stays private to the Ship"]
     H -- "Yes" --> J["Hourly listing on Ship storefront<br/>appears in Terminal marketplace"]
-    J --> K["Buyer Ship gets quote and orders<br/>no KYC for hourly"]
+    J --> Q["Buyer searches by inventory type and network<br/>CGNAT (dynamic IP) or Dedicated IP (preferred)"]
+    Q --> K["Buyer Ship gets quote and orders<br/>no KYC for hourly"]
     K --> L["Rental runs, metered hourly"]
-    L --> M["Resource added to buyer Ship inventory"]
+    L --> M["Resource added to buyer Ship inventory<br/>counts toward Ship type: TBD"]
     M --> N["After about 1 hour buyer may report"]
 ```
 
@@ -699,8 +809,12 @@ flowchart TD
 flowchart TD
     A["Seller account"] --> B{"KYC or seller T&C accepted?"}
     B -- "No" --> C["Cannot create a Hanger"]
-    B -- "Yes" --> D["Admin approval (proposed)"]
-    D --> E["Hanger created: seller's shop"]
+    B -- "Yes" --> A1["Seller submits Hanger Application<br/>status: submitted"]
+    A1 --> A2["Admin reviews manually<br/>status: under_review"]
+    A2 --> D{"Admin decision"}
+    D -- "Reject" --> R1["status: rejected<br/>write Admin audit; no Hanger created"]
+    D -- "Approve" --> D1["status: approved<br/>write Admin approval audit"]
+    D1 --> E["Hanger created only now: seller's shop"]
     E --> F["Monthly listings published<br/>mixed into Terminal"]
     F --> G["Buyer Ship leases for 1 month"]
     G --> H["Activation through seller panel API<br/>OS install / cPanel, buyer stays on site"]
@@ -825,17 +939,21 @@ flowchart TD
 | User Account (profile) | Shared | Accounts | accounts | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Login credentials / sessions | Shared | Accounts | account-credentials | – | PRIVATE | ON_DEMAND | CRITICAL / CREDENTIAL | Proposed |
 | Account role (derived) | Shared | Accounts | accounts | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
+| Membership level definitions (Lvl 1–4) | Shared | Accounts | membership-levels | – | PUBLIC | ALWAYS_ON | STANDARD | Proposed |
+| Account membership (level held by Subscription or Purchases) | Shared | Accounts | accounts | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Ship | User panel | Ships | ships | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Membership, Invitation | User panel | Ships | ships | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
-| Commercial tier | User panel | Ships | commercial | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
-| Inventory item, custom fields | User panel | Inventory | inventory | per Ship | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
+| Server slot and cloud storage usage (from Master's membership level) | User panel | Ships | commercial | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
+| Inventory Type Registry (seed and Admin-added entries) | Shared | Inventory | inventory-types | – | PUBLIC | ALWAYS_ON | STANDARD | Proposed |
+| Inventory item (incl. network and port-forwarding reachability), custom fields | User panel | Inventory | inventory | per Ship | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Enrollment records and tokens | User panel | Inventory | enrollment | per Ship | PRIVATE | ON_DEMAND | CRITICAL | Proposed |
 | Device identity, device ID, IP, abuse history | Shared | Inventory | device-ledger | – | PRIVATE | ON_DEMAND | CRITICAL / CREDENTIAL | Proposed |
 | Rating reports (aggregate), rental history (public part) | User panel | Terminal marketplace | public-ratings | – | PUBLIC | ALWAYS_ON | STANDARD | Proposed |
 | Rating reporter identity | User panel | Terminal marketplace | ratings-private | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Inventory audit | User panel | Inventory | inventory | per Ship | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
-| Listing, Ship storefront, Hanger public profile | User panel | Terminal marketplace | public-listings | – | PUBLIC | ALWAYS_ON | STANDARD | Proposed |
+| Listing (incl. inventory type and network for search), Ship storefront, Hanger public profile | User panel | Terminal marketplace | public-listings | – | PUBLIC | ALWAYS_ON | STANDARD | Proposed |
 | Hanger private settings, panel API reference | User panel | Terminal marketplace | hanger-private | – | PRIVATE | ON_DEMAND | CRITICAL | Proposed |
+| Hanger Application | Admin panel | Admin | hanger-applications | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | KYC / seller eligibility | Admin panel | Admin | kyc | – | PRIVATE | ON_DEMAND | CRITICAL / CREDENTIAL | Proposed |
 | Quote, Order, Rental | User panel | Terminal marketplace | orders | per Ship | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Settlement, Payout, ledger | User panel | Terminal marketplace | payouts | – | PRIVATE | ON_DEMAND | CRITICAL | Proposed |
@@ -851,10 +969,12 @@ flowchart TD
 | Ship events, audit | User panel | Activity | activity-audit | per Ship | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
 | Admin grants, bans, moderation | Admin panel | Admin | admin | – | PRIVATE | ON_DEMAND | CRITICAL | Proposed |
 | Disputes, fraud signals | Admin panel | Admin | admin-cases | – | PRIVATE | ON_DEMAND | PROTECTED | Proposed |
+| Hanger Approval Audit | Admin panel | Admin | admin-audit | – | PRIVATE | ON_DEMAND | CRITICAL | Proposed |
 | Admin audit | Admin panel | Admin | admin-audit | – | PRIVATE | ON_DEMAND | CRITICAL | Proposed |
 
 Notes:
 - Public marketplace listings and public ratings go in PUBLIC, ALWAYS_ON RACKs so Terminal can be browsed without waking private RACKs.
+- Hanger Applications store only a reference to KYC evidence; the KYC documents themselves stay in the CRITICAL kyc RACK.
 - Vault secrets, login credentials and sessions, KYC, device fingerprints and abuse history, and payouts go in CRITICAL or CREDENTIAL RACKs, which are ON_DEMAND and offline by default, matching the owner's "semi featured / off by default" rule.
 - Today the live Terminal V4 data is in five local stores: `db-ship`, `db-admin`, `db-commercial`, `db-radio`, `db-vault` (provisioned in `arcum-zh-host/src/provision.rs`). `db-vault` is already created with the Vault profile. The mapping above is the proposed native layout, not the current layout.
 
@@ -868,29 +988,39 @@ Notes:
 |---|---|---|---|
 | 1 | User accounts come first; account type Human or AI. | No global account record. A Pilot is a UUID plus a `ShipMembership` row in db-ship. Login uses operator-issued session tokens (`auth/sessions.json`, `SessionRecord`). | Add shared Account entity with registration and login. |
 | 2 | Spectator role for an account with no Ship. | Roles are only `ShipRole::Master` and `ShipRole::Crew`. | Add Spectator as a derived account role. |
-| 3 | Membership Type: Subscription or Purchases. | `subscriptions` table exists in the native table catalog (`plan`, `seats`, `renews`). | Link to accounts; define meaning. |
+| 3 | Membership Type: Subscription or Purchases, the way a user holds a membership level (Owner decision 2026-12-31). | `subscriptions` table exists in the native table catalog (`plan`, `seats`, `renews`). | Link to accounts and membership levels; billing mechanics TBD. |
 | 4 | Registrar (Human or AI) invites or assigns an existing account as Crew. | `ADD_PILOT` exists in store records; no account-first invite flow in the checked code. Stage D invitation work exists on separate work branches, not verified here. | Build account-first invite/assign. |
-| 5 | Ship types by loaded inventory. | No ship type field. | Add ship_type and loaded inventory count. |
-| 6 | Inventory shows classification, root/non-root, CGNAT/port forwarding, custom fields, ratings and audits. | `InventoryResource` has id, ship_id, resource_type, name, revision. `ServerDetails` has OS, architecture, CPU, RAM. | Add the owner fields and custom fields. |
+| 5 | Ship types by server count: 1–24, 25–49, 50–99, 100+ (Owner decision 2026-12-31). | No ship type field. | Add ship_type and loaded inventory count. Exactly one Master already matches the code. |
+| 6 | Inventory shows an extendable inventory type registry, root/non-root, CGNAT/Dedicated IP, port-forwarding reachability, custom fields, ratings and audits (Owner decision 2026-12-31). | `InventoryResource` has id, ship_id, resource_type, name, revision. `ServerDetails` has OS, architecture, CPU, RAM. | Add the Inventory Type Registry (seed Bare metal, Virtual, Desktop; Admin can add entries), the owner fields, listing/search preferences and custom fields. |
 | 7 | Enrolled servers not for rent by default; Master decides listing. | No listing flag on inventory. `Offer` exists for marketplace. | Add `listed_on_terminal`, default false. |
 | 8 | Enrollment ID with permanent device ID and IP; abuse history survives deletion. | Enrollment stores generations, device public key, tickets, tokens. `host_identity` is a 32-byte value. No permanent device/IP ledger found. | Add permanent device identity and abuse ledger. |
 | 9 | Ratings after about 1 hour; boost or very bad; rental history. | No rating entity found. `Verification` and fraud `Signal` exist for admin. | Add ratings and rental history. |
-| 10 | Terminal mixes Ship and Hanger listings; Hanger, KYC, seller T&C, monthly activation, payout after 1 month. | `marketplace.rs` has Offer with Hourly/Monthly terms, quotes, orders, allocations. `finance.rs` has settlement and ledger. No Hanger, KYC or storefront entity found. | Add Hanger, storefront, eligibility, payout schedule. |
+| 10 | Terminal mixes Ship and Hanger listings; Hanger, KYC, seller T&C, monthly activation, payout after 1 month. | `marketplace.rs` has Offer with Hourly/Monthly terms, quotes, orders, allocations. `finance.rs` has settlement and ledger. No Hanger, KYC or storefront entity found. | Add Hanger Application with manual Admin approval and approval audit, Hanger created only after approval, storefront, eligibility, payout schedule. |
 | 11 | Connector as AI operator with Master-granted scope: whole Ship or selected inventory. | Connectors, pilot grants, limits, logs and MCP delegation exist. Grants target Ship, Resource or Group (`common_authority::Target`). | Add explicit connector scope (whole Ship / selected inventory) for AI operators. |
 | 12 | Admin panel can ban users. | Admin grants, directory, fraud signals, disputes, audit exist. No ban found. | Add bans. |
 | 13 | SSDB app templates and custom labels. | Not found in ssdb-grid. | Proposed; needs SSDB support or an app-side template file. |
 | 14 | Native SSDB storage. | Live data is in local stores db-ship, db-admin, db-commercial, db-radio, db-vault. | Migration to native SSDB is separate ongoing work. |
+| 15 | Membership levels Lvl 1–4, held by a user account through Subscription or Purchases (Owner decision 2026-12-31). | `ShipEntitlements` is per Ship, with `PlanTier::BaseLocal` (5 inventory items, 0 GB), `Standard10G` (10, 10 GB) and `Level3Pro50G` (50, 50 GB). | The current code's `ShipEntitlements` tiers must be migrated to membership levels Lvl 1–4. Enforce who can create a Ship and the server-slot and cloud-storage limits from the account's level. |
 
 ### 7.2 Open owner decisions
 
-1. Can a Ship have more than one Master? Code enforces exactly one.
-2. Exact inventory thresholds for Orbital Ship and Space Ship. Only Water Boat (at least 1 server) and Intergalactic (100+) are stated. Do rented items count toward loaded inventory?
-3. Full lists: other enrollable inventory types besides Servers; server classifications besides Bare metal and VPS; network types besides CGNAT and Port forwarding.
-4. KYC: which documents, which jurisdictions, and how the owner's note about countries asking for KYC applies. Also whether Hanger approval is manual by Admin.
-5. Meaning of Membership Type "Subscription" versus "Purchases", and how commercial tiers relate to Ship types. Base/Local inventory limit (code says 5) is not stated by the owner.
-6. Rating rules: exact delay before a report, scoring scale for "Rental Quality", and how boosts and "very bad" marks change ranking.
-7. Payout terms for Hanger sellers (commission, refunds, disputes), and hourly settlement timing.
-8. Login method for accounts, and whether AI accounts register themselves or are created by a Human.
+1. **Rented servers:** do rented servers count toward the Ship type?
+2. **Lvl 4 storage:** how much cloud storage does Lvl 4 include?
+3. **KYC rules:** which KYC documents are required, and what rules apply in each country, including the owner's earlier note about countries asking for KYC?
+4. **Billing mechanics:** how do Subscription and Purchases charge for and grant membership levels?
+
+Other implementation details not covered by these decisions remain marked TBD in the tables above, such as login method, rating timing and scoring scale, and payout commission and refund terms.
+
+### 7.3 Owner decisions 2026-12-31
+
+| # | Decision | Source |
+|---|---|---|
+| 1 | A Ship has exactly one Master, plus Crew. Matches current code. | Owner decision 2026-12-31 |
+| 2 | Ship types by server count: Water Boat 1–24, Orbital Ship 25–49, Space Ship 50–99, Intergalactic 100+. | Owner decision 2026-12-31 |
+| 3 | Inventory types are an extendable registry. Seed entries: Bare metal, Virtual, Desktop. Admin adds further entries. | Owner decision 2026-12-31 |
+| 4 | Network types: CGNAT (dynamic IP) and Dedicated IP (preferred by buyers), shown as a listing and search preference. Port forwarding remains only a reachability attribute. | Owner decision 2026-12-31 |
+| 5 | A seller submits a Hanger Application; an Admin reviews it manually; the Hanger is created only after approval. | Owner decision 2026-12-31 |
+| 6 | Membership levels Lvl 1–4 replace Base/Local, Standard and Level 3/Pro. Subscription or Purchases is how a user holds a level. | Owner decision 2026-12-31 |
 
 ---
 
@@ -927,7 +1057,7 @@ Paths are relative to `apps/arcum-terminal-v4/crates/` at commit `ac2c5d2f`.
 | Marketplace | `SpendingGrant`, `Budget`, `Capacity` | member spending limit, ship budget, provider capacity pool | `arcum-domain/src/marketplace.rs` |
 | Finance | `Account`, `Transaction`, `Settlement`, `Dispute` | ledger accounts and postings; settlement states; dispute states | `arcum-domain/src/finance.rs` |
 | Finance | `Allocation`, `MeterReport`, `Charge` | hourly metering, service state, downtime credits | `arcum-domain/src/metering.rs`, `arcum-domain/src/economy.rs` |
-| Commercial | `PlanTier`, `ShipEntitlements` | BaseLocal, Standard10G, Level3Pro50G; storage, inventory, executor, AI limits | `arcum-domain/src/entitlements.rs` |
+| Commercial | `PlanTier`, `ShipEntitlements` | BaseLocal, Standard10G, Level3Pro50G; storage, inventory, executor, AI limits. Must be migrated to membership levels (Owner decision 2026-12-31) | `arcum-domain/src/entitlements.rs` |
 | Gateway | `ConnectorRecord` | ship_id, name, source, provider, transport, endpoint_url, secret_ref_id, enabled | `arcum-domain/src/connectors.rs` |
 | Gateway | `ConnectorTemplate` | mcp-remote, openai-api, anthropic-api, openrouter, huggingface, http-api, postgres, ssh-server | `arcum-domain/src/connectors.rs` |
 | Gateway | `ConnectorPilotGrant`, `DynamicToolRecord`, `ConnectorInvocationLog` | tool, rate, token and spend limits; tools/models; call audit | `arcum-domain/src/connectors.rs` |
@@ -948,4 +1078,4 @@ Paths are relative to `apps/arcum-terminal-v4/crates/` at commit `ac2c5d2f`.
 | Storage | mapper | Visibility Public/Shared/Private; Protection Standard/Protected/Critical; Purpose incl. PublicCatalog, Audit, TenantCritical | `arcum-store/src/mapper.rs` |
 | Storage | stores | db-ship, db-admin, db-commercial, db-radio, db-vault | `arcum-zh-host/src/provision.rs` |
 
-Not found in the checked code: global User Account, Spectator, Ship type, server classification, root/non-root privilege, CGNAT/port forwarding, custom inventory fields, ratings, permanent device ID/IP ledger, Hanger, KYC, Ship storefront, bans.
+Not found in the checked code: global User Account, Spectator, membership levels Lvl 1–4, Ship type, inventory type registry, root/non-root privilege, CGNAT/Dedicated IP/port forwarding, custom inventory fields, ratings, permanent device ID/IP ledger, Hanger, Hanger Application, KYC, Ship storefront, bans.
