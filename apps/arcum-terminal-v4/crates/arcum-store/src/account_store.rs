@@ -1,1468 +1,1799 @@
-//! Phase 3 db-ship connector metadata and dynamic tool/model registry.
-//! Stores ConnectorRecord and DynamicToolRecord in db-ship under isolated
-//! @connector/<ship> and @dtool/<ship>/<connector> owner namespaces.
-//! Plaintext secrets are NEVER stored here — only secret_ref_id pointing to db-vault.
+//! Isolated local SSDB store for the shared Zero App Client account layer:
+//! Accounts (Human/AI, salted credentials, MembershipLevel Lvl1..4, ban status),
+//! Account sessions, Ships (single Master), Crew invitations/assignments/revocations
+//! with registrar audit, extendable Inventory/Network Type registries, and
+//! Hanger Applications with manual Admin approval audit.
 
-use super::*;
-use arcum_domain::connectors::{ConnectorRecord, DynamicToolRecord};
-use serde::{Serialize, de::DeserializeOwned};
-use std::collections::{HashMap, HashSet};
+use crate::{
+    mapper::{Protection, Purpose, RackIdentity, ScopeKey, Visibility},
+    route_registry::RouteRegistry,
+    StoreError, LIST_LIMIT,
+};
+use arcum_domain::{
+    hanger::{Hanger, HangerApplication, HangerApprovalAudit, SellerEligibilityMethod},
+    inventory::{seed_inventory_types, seed_network_types, InventoryTypeEntry, NetworkTypeEntry},
+    ship::{
+        derive_ship_type, CrewAuditAction, CrewAuditEvent, CrewInvitation, InvitationState,
+        PilotKind, ShipMembership, ShipRecord, ShipRole, ShipType, ShipTypeConfig,
+        DEFAULT_INVITE_TTL_SECS,
+    },
+    zero_app_client::{
+        derive_account_role, normalize_handle, Account, AccountKind, AccountRole, AccountStatus,
+        MembershipLevel, MembershipType, PasswordHash,
+    },
+};
+use libssdb::client::{
+    decode_matches, decode_scalars, Change, Compare, Endpoint, Filter, Operation, Outcome, Profile,
+    Scalar, ScalarRef, Session,
+};
+use rand::RngCore;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
 
-const CONNECTOR_KIND: &str = "CONNECTOR_V1";
-const DYNAMIC_TOOL_KIND: &str = "DYNAMIC_TOOL_V1";
-const CONNECTOR_GRANT_KIND: &str = "CONNECTOR_GRANT_V1";
-const CONNECTOR_LOG_KIND: &str = "CONNECTOR_LOG_V1";
+pub const TABLE: &str = "accounts-v1";
+pub const FENCE: &str = "@accounts-fence-v1";
+const FENCE_ROW: u64 = 1;
+
+const ACCOUNT_KIND: &str = "ACCOUNT_V1";
+const SESSION_KIND: &str = "SESSION_V1";
+const SHIP_KIND: &str = "SHIP_V1";
+const MEMBERSHIP_KIND: &str = "MEMBERSHIP_V1";
+const INVITE_KIND: &str = "INVITE_V1";
+const CREW_AUDIT_KIND: &str = "CREW_AUDIT_V1";
+const INV_TYPE_KIND: &str = "INV_TYPE_V1";
+const NET_TYPE_KIND: &str = "NET_TYPE_V1";
+const HANGER_APP_KIND: &str = "HANGER_APP_V1";
+const HANGER_KIND: &str = "HANGER_V1";
+const HANGER_AUDIT_KIND: &str = "HANGER_AUDIT_V1";
+const ADMIN_AUDIT_KIND: &str = "ADMIN_AUDIT_V1";
+
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSession {
+    pub session_id: Uuid,
+    pub account_id: Uuid,
+    pub token_hash_hex: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAccountAudit {
+    pub audit_id: Uuid,
+    pub admin_account_id: Uuid,
+    pub target_account_id: Uuid,
+    pub action: String,
+    pub detail: Option<String>,
+    pub occurred_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HangerReviewDecision {
+    UnderReview,
+    Approve,
+    Reject,
+}
+
+#[derive(Clone)]
+struct AccountRack {
+    scope: ScopeKey,
+    session: Arc<Session>,
+    wake: Arc<Mutex<Vec<Instant>>>,
+}
+
+struct Fence {
+    version: u64,
+    next: u64,
+}
+
+struct Stored<T> {
+    row: u64,
+    version: u64,
+    rev: u64,
+    value: T,
+}
 
 struct Row {
-    id: String,
+    key: String,
     owner: String,
+    kind: String,
     body: String,
-    kind: &'static str,
-    state: &'static str,
     revision: i64,
 }
 
 impl Row {
+    fn new<T: Serialize>(
+        scope: ScopeKey,
+        key: String,
+        kind: &str,
+        value: &T,
+        rev: u64,
+    ) -> Result<Self, StoreError> {
+        let body = serde_json::to_string(value).map_err(|_| StoreError::Decode)?;
+        if key.is_empty() || key == FENCE || kind.is_empty() || rev == 0 || body.len() > 4000 {
+            return Err(StoreError::Limit);
+        }
+        Ok(Self {
+            key,
+            owner: scope.tenant.to_string(),
+            kind: kind.into(),
+            body,
+            revision: i64::try_from(rev).map_err(|_| StoreError::Limit)?,
+        })
+    }
+
     fn refs(&self) -> [ScalarRef<'_>; 6] {
         [
-            ScalarRef::Text(&self.id),
+            ScalarRef::Text(&self.key),
             ScalarRef::Text(&self.owner),
+            ScalarRef::Text(&self.kind),
             ScalarRef::Text(&self.body),
-            ScalarRef::Text(self.kind),
-            ScalarRef::Text(self.state),
+            ScalarRef::Text("V1"),
             ScalarRef::Integer(self.revision),
         ]
     }
-}
-
-fn rev(n: u64) -> Result<i64, StoreError> {
-    if n == 0 {
-        return Err(StoreError::Decode);
-    }
-    i64::try_from(n).map_err(|_| StoreError::Limit)
-}
-
-fn encode<T: Serialize>(v: &T) -> Result<String, StoreError> {
-    let s = serde_json::to_string(v).map_err(|_| StoreError::Decode)?;
-    if s.len() > 4000 {
-        return Err(StoreError::Limit);
-    }
-    Ok(s)
-}
-
-fn decode<T: DeserializeOwned>(
-    values: &[Scalar],
-    owner: &str,
-    kind: &str,
-) -> Result<(String, T, i64, String), StoreError> {
-    let [
-        Scalar::Text(id),
-        Scalar::Text(own),
-        Scalar::Text(body),
-        Scalar::Text(k),
-        Scalar::Text(state),
-        Scalar::Integer(revision),
-    ] = values
-    else {
-        return Err(StoreError::Decode);
-    };
-    if own != owner || k != kind || *revision <= 0 || body.len() > 4000 {
-        return Err(StoreError::Denied);
-    }
-    let value = serde_json::from_str(body).map_err(|_| StoreError::Decode)?;
-    Ok((id.clone(), value, *revision, state.clone()))
-}
-
-fn fence_row(scope: ScopeKey, next: u64) -> Result<Row, StoreError> {
-    Ok(Row {
-        id: FENCE_ID.into(),
-        owner: scope.tenant.to_string(),
-        body: next.to_string(),
-        kind: "FENCE",
-        state: "ACTIVE",
-        revision: rev(scope.policy_revision)?,
-    })
 }
 
 fn engine(e: libssdb::client::Error) -> StoreError {
     StoreError::Engine(e.to_string())
 }
 
-#[derive(Clone)]
-pub struct ShipConnectorStore(pub(super) ShipAuthorityReader);
+fn account_kind_to_pilot(kind: AccountKind) -> PilotKind {
+    match kind {
+        AccountKind::Human => PilotKind::Human,
+        AccountKind::Ai => PilotKind::AiAgent,
+    }
+}
 
-impl ShipConnectorStore {
+fn sha256_hex(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn random_session_token() -> String {
+    let mut buf = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+impl AccountRack {
+    fn open_raw(
+        registry: &RouteRegistry,
+        scope: ScopeKey,
+        connection: &Path,
+    ) -> Result<Self, StoreError> {
+        if scope.purpose != Purpose::ZeroAppAccounts {
+            return Err(StoreError::Denied);
+        }
+        let route = registry.resolve(scope)?;
+        crate::terminal_contract()?;
+        let endpoint = Endpoint::read(connection).map_err(|_| StoreError::Contract)?;
+        if scope.tenant.is_nil()
+            || scope.policy_revision == 0
+            || route.visibility != Visibility::Private
+            || route.protection != Protection::Protected
+            || endpoint.profile != Profile::Private
+            || RackIdentity::from_endpoint(&endpoint) != route.identity
+        {
+            return Err(StoreError::Denied);
+        }
+        if endpoint.tables.len() != 2
+            || !endpoint
+                .tables
+                .iter()
+                .any(|t| t.name == "records" && t.columns == 2 && t.revision > 0)
+            || !endpoint
+                .tables
+                .iter()
+                .any(|t| t.name == TABLE && t.columns == 6 && t.revision > 0)
+        {
+            return Err(StoreError::Contract);
+        }
+        let session = Session::open(connection).map_err(|_| StoreError::Contract)?;
+        if session.profile() != Profile::Private {
+            return Err(StoreError::Denied);
+        }
+        Ok(Self {
+            scope,
+            session: Arc::new(session),
+            wake: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    fn admit(&self) -> Result<(), StoreError> {
+        let mut calls = self.wake.lock().map_err(|_| StoreError::Contract)?;
+        let now = Instant::now();
+        calls.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(5));
+        if calls.len() >= 512 {
+            return Err(StoreError::Limit);
+        }
+        calls.push(now);
+        Ok(())
+    }
+
+    fn fence(&self) -> Result<Fence, StoreError> {
+        let table = self.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+        self.admit()?;
+        let (version, bytes) = match table
+            .read(*Uuid::new_v4().as_bytes(), FENCE_ROW, &[0, 1, 2, 3, 4, 5])
+            .map_err(engine)?
+        {
+            Outcome::Data { version, bytes } if version > 0 => (version, bytes),
+            Outcome::Missing => return Err(StoreError::Missing),
+            _ => return Err(StoreError::Decode),
+        };
+        let values = decode_scalars(&bytes).map_err(|_| StoreError::Decode)?;
+        let [
+            Scalar::Text(id),
+            Scalar::Text(owner),
+            Scalar::Text(kind),
+            Scalar::Text(next),
+            Scalar::Text(v),
+            Scalar::Integer(rev),
+        ] = values.as_slice()
+        else {
+            return Err(StoreError::Decode);
+        };
+        let expected_rev =
+            i64::try_from(self.scope.policy_revision).map_err(|_| StoreError::Limit)?;
+        let next_row: u64 = next.parse().map_err(|_| StoreError::Decode)?;
+        if id != FENCE
+            || owner != &self.scope.tenant.to_string()
+            || kind != "FENCE"
+            || v != "V1"
+            || *rev != expected_rev
+            || next_row < 2
+            || next.starts_with('0')
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(Fence {
+            version,
+            next: next_row,
+        })
+    }
+
+    fn check(&self, f: &Fence) -> Result<(), StoreError> {
+        let cur = self.fence()?;
+        if cur.version != f.version || cur.next != f.next {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    fn get<T: DeserializeOwned>(
+        &self,
+        f: &Fence,
+        key: &str,
+        expected_kind: &str,
+    ) -> Result<Option<Stored<T>>, StoreError> {
+        let table = self.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+        self.admit()?;
+        let Some(row) = table
+            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(key))
+            .map_err(engine)?
+        else {
+            return Ok(None);
+        };
+        if row <= FENCE_ROW || row >= f.next {
+            return Err(StoreError::Conflict);
+        }
+        self.admit()?;
+        let (version, bytes) = match table
+            .read(*Uuid::new_v4().as_bytes(), row, &[0, 1, 2, 3, 4, 5])
+            .map_err(engine)?
+        {
+            Outcome::Data { version, bytes } if version > 0 => (version, bytes),
+            Outcome::Missing => return Ok(None),
+            _ => return Err(StoreError::Decode),
+        };
+        let values = decode_scalars(&bytes).map_err(|_| StoreError::Decode)?;
+        let [
+            Scalar::Text(k),
+            Scalar::Text(own),
+            Scalar::Text(kind),
+            Scalar::Text(body),
+            Scalar::Text(v),
+            Scalar::Integer(rev),
+        ] = values.as_slice()
+        else {
+            return Err(StoreError::Decode);
+        };
+        let expected_owner = self.scope.tenant.to_string();
+        if k != key || own != &expected_owner || kind != expected_kind || v != "V1" || *rev <= 0 {
+            return Err(StoreError::Denied);
+        }
+        let value = serde_json::from_str(body).map_err(|_| StoreError::Decode)?;
+        Ok(Some(Stored {
+            row,
+            version,
+            rev: u64::try_from(*rev).map_err(|_| StoreError::Decode)?,
+            value,
+        }))
+    }
+
+    fn list<T: DeserializeOwned>(
+        &self,
+        f: &Fence,
+        expected_kind: &str,
+    ) -> Result<Vec<Stored<T>>, StoreError> {
+        let owner = self.scope.tenant.to_string();
+        let table = self.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+        self.admit()?;
+        let bytes = match table
+            .submit_paginated(
+                *Uuid::new_v4().as_bytes(),
+                &Operation::Match {
+                    columns: &[0, 1, 2, 3, 4, 5],
+                    filter: Filter {
+                        column: 1,
+                        compare: Compare::Equal,
+                        value: ScalarRef::Text(&owner),
+                    },
+                    limit: LIST_LIMIT,
+                },
+            )
+            .map_err(engine)?
+        {
+            Outcome::Missing => return Ok(Vec::new()),
+            Outcome::Data { bytes, .. } => bytes,
+            Outcome::Committed(_) => {
+                return Err(StoreError::Engine(
+                    "accounts match returned a mutation".into(),
+                ))
+            }
+        };
+        let rows = decode_matches(&bytes).map_err(|_| StoreError::Decode)?;
+        let mut out = Vec::new();
+        for m in rows {
+            if m.row <= FENCE_ROW || m.row >= f.next {
+                continue;
+            }
+            let [
+                Scalar::Text(_k),
+                Scalar::Text(own),
+                Scalar::Text(kind),
+                Scalar::Text(body),
+                Scalar::Text(v),
+                Scalar::Integer(rev),
+            ] = m.values.as_slice()
+            else {
+                continue;
+            };
+            if own == &owner && kind == expected_kind && v == "V1" && *rev > 0 {
+                let value = serde_json::from_str(body).map_err(|_| StoreError::Decode)?;
+                out.push(Stored {
+                    row: m.row,
+                    version: m.version,
+                    rev: u64::try_from(*rev).map_err(|_| StoreError::Decode)?,
+                    value,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn commit(
+        &self,
+        f: &Fence,
+        updates: Vec<(u64, u64, Row)>,
+        inserts: Vec<Row>,
+    ) -> Result<(), StoreError> {
+        let next = f
+            .next
+            .checked_add(u64::try_from(inserts.len()).map_err(|_| StoreError::Limit)?)
+            .ok_or(StoreError::Limit)?;
+        let owner = self.scope.tenant.to_string();
+        let next_str = next.to_string();
+        let policy_rev = i64::try_from(self.scope.policy_revision).map_err(|_| StoreError::Limit)?;
+        let fence_vals = [
+            ScalarRef::Text(FENCE),
+            ScalarRef::Text(&owner),
+            ScalarRef::Text("FENCE"),
+            ScalarRef::Text(&next_str),
+            ScalarRef::Text("V1"),
+            ScalarRef::Integer(policy_rev),
+        ];
+
+        let update_refs: Vec<[ScalarRef<'_>; 6]> = updates.iter().map(|(_, _, r)| r.refs()).collect();
+        let insert_refs: Vec<[ScalarRef<'_>; 6]> = inserts.iter().map(Row::refs).collect();
+
+        let mut changes: Vec<Change<'_>> = Vec::with_capacity(1 + updates.len() + inserts.len());
+        changes.push(Change::Update {
+            row: FENCE_ROW,
+            version: f.version,
+            values: &fence_vals,
+        });
+        for ((row, version, _), refs) in updates.iter().zip(update_refs.iter()) {
+            changes.push(Change::Update {
+                row: *row,
+                version: *version,
+                values: refs,
+            });
+        }
+        for (idx, refs) in insert_refs.iter().enumerate() {
+            let row = f.next + u64::try_from(idx).map_err(|_| StoreError::Limit)?;
+            changes.push(Change::Insert { row, values: refs });
+        }
+
+        let table = self.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+        self.admit()?;
+        match table.submit(
+            *Uuid::new_v4().as_bytes(),
+            &Operation::Commit { changes: &changes },
+        ) {
+            Ok(Outcome::Committed(_)) => Ok(()),
+            Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
+            _ => Err(StoreError::Engine("accounts commit outcome unknown".into())),
+        }
+    }
+}
+
+/// Provision an empty local SSDB accounts rack with its fence and seed Inventory/Network types.
+pub fn initialize_empty_accounts_rack(
+    registry: &RouteRegistry,
+    scope: ScopeKey,
+    connection: &Path,
+    exclusive_empty_verified: bool,
+    now: u64,
+) -> Result<(), StoreError> {
+    if !exclusive_empty_verified {
+        return Err(StoreError::Denied);
+    }
+    let rack = AccountRack::open_raw(registry, scope, connection)?;
+    let table = rack.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+    rack.admit()?;
+    if table
+        .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(FENCE))
+        .map_err(engine)?
+        .is_some()
+    {
+        return Ok(());
+    }
+
+    let inv_seeds = seed_inventory_types(now);
+    let net_seeds = seed_network_types(now);
+    let mut seed_rows = Vec::with_capacity(inv_seeds.len() + net_seeds.len());
+    for entry in inv_seeds {
+        seed_rows.push(Row::new(
+            scope,
+            format!("@inv-type/{}", entry.inventory_type_id),
+            INV_TYPE_KIND,
+            &entry,
+            1,
+        )?);
+    }
+    for entry in net_seeds {
+        seed_rows.push(Row::new(
+            scope,
+            format!("@net-type/{}", entry.network_type_id),
+            NET_TYPE_KIND,
+            &entry,
+            1,
+        )?);
+    }
+
+    let next = 2u64 + u64::try_from(seed_rows.len()).map_err(|_| StoreError::Limit)?;
+    let owner = scope.tenant.to_string();
+    let next_str = next.to_string();
+    let policy_rev = i64::try_from(scope.policy_revision).map_err(|_| StoreError::Limit)?;
+    let fence_vals = [
+        ScalarRef::Text(FENCE),
+        ScalarRef::Text(&owner),
+        ScalarRef::Text("FENCE"),
+        ScalarRef::Text(&next_str),
+        ScalarRef::Text("V1"),
+        ScalarRef::Integer(policy_rev),
+    ];
+    let seed_refs: Vec<[ScalarRef<'_>; 6]> = seed_rows.iter().map(Row::refs).collect();
+    let mut changes = Vec::with_capacity(1 + seed_refs.len());
+    changes.push(Change::Insert {
+        row: FENCE_ROW,
+        values: &fence_vals,
+    });
+    for (idx, refs) in seed_refs.iter().enumerate() {
+        changes.push(Change::Insert {
+            row: 2 + u64::try_from(idx).map_err(|_| StoreError::Limit)?,
+            values: refs,
+        });
+    }
+    rack.admit()?;
+    match table.submit(
+        *Uuid::new_v4().as_bytes(),
+        &Operation::Commit { changes: &changes },
+    ) {
+        Ok(Outcome::Committed(_)) => Ok(()),
+        Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
+        _ => Err(StoreError::Engine("accounts init outcome unknown".into())),
+    }
+}
+
+#[derive(Clone)]
+pub struct AccountStore {
+    rack: AccountRack,
+}
+
+impl AccountStore {
     pub fn open(
         registry: &RouteRegistry,
         scope: ScopeKey,
         connection: &Path,
     ) -> Result<Self, StoreError> {
-        Ok(Self(ShipAuthorityReader::open(
-            registry, scope, connection,
-        )?))
+        let rack = AccountRack::open_raw(registry, scope, connection)?;
+        let f = rack.fence()?;
+        rack.check(&f)?;
+        Ok(Self { rack })
     }
 
-    fn connector_owner(ship: Uuid) -> String {
-        format!("@connector/{ship}")
-    }
-
-    fn tool_owner(ship: Uuid, connector: Uuid) -> String {
-        format!("@dtool/{ship}/{connector}")
-    }
-
-    fn verify_ctx(&self, ctx: &ShipContext) -> Result<(), StoreError> {
-        if ctx.ship_id() != self.0.scope.tenant
-            || ctx.policy_revision() != self.0.scope.policy_revision
-        {
-            return Err(StoreError::Denied);
-        }
-        Ok(())
-    }
-
-    pub fn create_connector(
+    /// Register a new Human or AI account. Starts with no Ships (Spectator role).
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_account(
         &self,
-        ctx: &ShipContext,
-        record: &ConnectorRecord,
-    ) -> Result<ConnectorRecord, StoreError> {
-        self.verify_ctx(ctx)?;
-        if record.ship_id != ctx.ship_id() || record.validate().is_err() {
-            return Err(StoreError::Denied);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let id_key = format!("@connector/{}", record.id);
-        self.0.admit()?;
-        if table
-            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(&id_key))
-            .map_err(engine)?
-            .is_some()
-        {
-            return Err(StoreError::Conflict);
-        }
-        let next_row = snap.next_row.checked_add(1).ok_or(StoreError::Limit)?;
-        let fence = fence_row(self.0.scope, next_row)?;
-        let conn_row = Row {
-            id: id_key,
-            owner: Self::connector_owner(record.ship_id),
-            body: encode(record)?,
-            kind: CONNECTOR_KIND,
-            state: if record.enabled { "ACTIVE" } else { "DISABLED" },
-            revision: 1,
-        };
-        let fence_refs = fence.refs();
-        let conn_refs = conn_row.refs();
-        self.0.admit()?;
-        match table.submit(
-            *Uuid::new_v4().as_bytes(),
-            &Operation::Commit {
-                changes: &[
-                    Change::Update {
-                        row: FENCE_ROW,
-                        version: snap.fence_version,
-                        values: &fence_refs,
-                    },
-                    Change::Insert {
-                        row: snap.next_row,
-                        values: &conn_refs,
-                    },
-                ],
-            },
-        ) {
-            Ok(Outcome::Committed(_)) => Ok(record.clone()),
-            Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine(
-                "connector commit outcome unknown".into(),
-            )),
-        }
-    }
-
-    pub fn list_connectors(&self, ctx: &ShipContext) -> Result<Vec<ConnectorRecord>, StoreError> {
-        self.verify_ctx(ctx)?;
-        self.list_connectors_for_ship(ctx.ship_id())
-    }
-
-    pub fn count_all_connectors(&self) -> Result<u32, StoreError> {
-        let list = self.list_connectors_for_ship(self.0.scope.tenant)?;
-        u32::try_from(list.len()).map_err(|_| StoreError::Limit)
-    }
-
-    fn list_connectors_for_ship(&self, ship: Uuid) -> Result<Vec<ConnectorRecord>, StoreError> {
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let owner = Self::connector_owner(ship);
-        self.0.admit()?;
-        let rows = match table
-            .submit_paginated(
-                *Uuid::new_v4().as_bytes(),
-                &Operation::Match {
-                    columns: &[0, 1, 2, 3, 4, 5],
-                    filter: Filter {
-                        column: 1,
-                        compare: Compare::Equal,
-                        value: ScalarRef::Text(&owner),
-                    },
-                    limit: LIST_LIMIT,
-                },
-            )
-            .map_err(engine)?
-        {
-            Outcome::Missing => Vec::new(),
-            Outcome::Data { bytes, .. } => {
-                decode_matches(&bytes).map_err(|_| StoreError::Decode)?
-            }
-            _ => return Err(StoreError::Decode),
-        };
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for row in rows {
-            validate_intent_row(row.row, snap.next_row)?;
-            let (id, rec, _, _) = decode::<ConnectorRecord>(&row.values, &owner, CONNECTOR_KIND)?;
-            if rec.ship_id != ship
-                || id != format!("@connector/{}", rec.id)
-                || rec.validate().is_err()
-                || !seen.insert(rec.id)
-            {
-                return Err(StoreError::Denied);
-            }
-            out.push(rec);
-        }
-        out.sort_by_key(|c| c.created_at);
-        Ok(out)
-    }
-
-    pub fn get_connector(
-        &self,
-        ctx: &ShipContext,
-        connector_id: Uuid,
-    ) -> Result<Option<ConnectorRecord>, StoreError> {
-        self.verify_ctx(ctx)?;
-        if connector_id.is_nil() {
-            return Err(StoreError::Denied);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let key = format!("@connector/{connector_id}");
-        self.0.admit()?;
-        let Some(row) = table
-            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(&key))
-            .map_err(engine)?
-        else {
-            return Ok(None);
-        };
-        validate_intent_row(row, snap.next_row)?;
-        self.0.admit()?;
-        let bytes = match table
-            .read(*Uuid::new_v4().as_bytes(), row, &[0, 1, 2, 3, 4, 5])
-            .map_err(engine)?
-        {
-            Outcome::Data { version, bytes } if version > 0 => bytes,
-            Outcome::Missing => return Ok(None),
-            _ => return Err(StoreError::Decode),
-        };
-        let values = decode_scalars(&bytes).map_err(|_| StoreError::Decode)?;
-        let owner = Self::connector_owner(ctx.ship_id());
-        let (id, rec, _, _) = decode::<ConnectorRecord>(&values, &owner, CONNECTOR_KIND)?;
-        if rec.ship_id != ctx.ship_id() || rec.id != connector_id || id != key {
-            return Err(StoreError::Denied);
-        }
-        Ok(Some(rec))
-    }
-
-    pub fn register_tool(
-        &self,
-        ctx: &ShipContext,
-        tool: &DynamicToolRecord,
-    ) -> Result<DynamicToolRecord, StoreError> {
-        self.verify_ctx(ctx)?;
-        if tool.ship_id != ctx.ship_id() || tool.validate().is_err() {
-            return Err(StoreError::Denied);
-        }
-        if self.get_connector(ctx, tool.connector_id)?.is_none() {
-            return Err(StoreError::Missing);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let id_key = format!("@dtool/{}", tool.id);
-        self.0.admit()?;
-        if table
-            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(&id_key))
-            .map_err(engine)?
-            .is_some()
-        {
-            return Err(StoreError::Conflict);
-        }
-        let next_row = snap.next_row.checked_add(1).ok_or(StoreError::Limit)?;
-        let fence = fence_row(self.0.scope, next_row)?;
-        let tool_row = Row {
-            id: id_key,
-            owner: Self::tool_owner(tool.ship_id, tool.connector_id),
-            body: encode(tool)?,
-            kind: DYNAMIC_TOOL_KIND,
-            state: if tool.enabled { "ACTIVE" } else { "DISABLED" },
-            revision: 1,
-        };
-        let fence_refs = fence.refs();
-        let tool_refs = tool_row.refs();
-        self.0.admit()?;
-        match table.submit(
-            *Uuid::new_v4().as_bytes(),
-            &Operation::Commit {
-                changes: &[
-                    Change::Update {
-                        row: FENCE_ROW,
-                        version: snap.fence_version,
-                        values: &fence_refs,
-                    },
-                    Change::Insert {
-                        row: snap.next_row,
-                        values: &tool_refs,
-                    },
-                ],
-            },
-        ) {
-            Ok(Outcome::Committed(_)) => Ok(tool.clone()),
-            Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine(
-                "dynamic tool commit outcome unknown".into(),
-            )),
-        }
-    }
-
-    pub fn list_tools(
-        &self,
-        ctx: &ShipContext,
-        connector_id: Uuid,
-    ) -> Result<Vec<DynamicToolRecord>, StoreError> {
-        self.verify_ctx(ctx)?;
-        if connector_id.is_nil() {
-            return Err(StoreError::Denied);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let owner = Self::tool_owner(ctx.ship_id(), connector_id);
-        self.0.admit()?;
-        let rows = match table
-            .submit_paginated(
-                *Uuid::new_v4().as_bytes(),
-                &Operation::Match {
-                    columns: &[0, 1, 2, 3, 4, 5],
-                    filter: Filter {
-                        column: 1,
-                        compare: Compare::Equal,
-                        value: ScalarRef::Text(&owner),
-                    },
-                    limit: LIST_LIMIT,
-                },
-            )
-            .map_err(engine)?
-        {
-            Outcome::Missing => Vec::new(),
-            Outcome::Data { bytes, .. } => {
-                decode_matches(&bytes).map_err(|_| StoreError::Decode)?
-            }
-            _ => return Err(StoreError::Decode),
-        };
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for row in rows {
-            validate_intent_row(row.row, snap.next_row)?;
-            let (id, rec, _, _) =
-                decode::<DynamicToolRecord>(&row.values, &owner, DYNAMIC_TOOL_KIND)?;
-            if rec.ship_id != ctx.ship_id()
-                || rec.connector_id != connector_id
-                || id != format!("@dtool/{}", rec.id)
-                || rec.validate().is_err()
-                || !seen.insert(rec.id)
-            {
-                return Err(StoreError::Denied);
-            }
-            out.push(rec);
-        }
-        out.sort_by_key(|t| t.created_at);
-        Ok(out)
-    }
-
-    pub fn count_tools_by_connector(
-        &self,
-        ctx: &ShipContext,
-        connector_ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, usize>, StoreError> {
-        let mut counts = HashMap::new();
-        for &id in connector_ids {
-            let list = self.list_tools(ctx, id)?;
-            counts.insert(id, list.len());
-        }
-        Ok(counts)
-    }
-
-    fn grant_owner(ship: Uuid) -> String {
-        format!("@cgrant/{ship}")
-    }
-
-    fn grant_key(pilot_id: Uuid, connector_id: Uuid) -> String {
-        format!("@cgrant/{pilot_id}/{connector_id}")
-    }
-
-    fn log_owner(ship: Uuid) -> String {
-        format!("@clog/{ship}")
-    }
-
-    /// Create or update a per-Pilot connector grant in db-ship (Master-only).
-    pub fn upsert_pilot_grant(
-        &self,
-        ctx: &ShipContext,
-        grant: &arcum_domain::connectors::ConnectorPilotGrant,
-    ) -> Result<arcum_domain::connectors::ConnectorPilotGrant, StoreError> {
-        self.verify_ctx(ctx)?;
-        if ctx.role() != arcum_domain::ship::ShipRole::Master {
-            return Err(StoreError::Denied);
-        }
-        if grant.ship_id != ctx.ship_id() || grant.validate().is_err() {
-            return Err(StoreError::Denied);
-        }
-        if self.get_connector(ctx, grant.connector_id)?.is_none() {
-            return Err(StoreError::Missing);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let id_key = Self::grant_key(grant.pilot_id, grant.connector_id);
-        let owner = Self::grant_owner(grant.ship_id);
-        self.0.admit()?;
-        if let Some(row) = table
-            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(&id_key))
-            .map_err(engine)?
-        {
-            validate_intent_row(row, snap.next_row)?;
-            self.0.admit()?;
-            let (version, bytes) = match table
-                .read(*Uuid::new_v4().as_bytes(), row, &[0, 1, 2, 3, 4, 5])
-                .map_err(engine)?
-            {
-                Outcome::Data { version, bytes } if version > 0 => (version, bytes),
-                _ => return Err(StoreError::Decode),
-            };
-            let values = decode_scalars(&bytes).map_err(|_| StoreError::Decode)?;
-            let (_, existing, existing_rev, _) = decode::<
-                arcum_domain::connectors::ConnectorPilotGrant,
-            >(
-                &values, &owner, CONNECTOR_GRANT_KIND
-            )?;
-            let mut updated = grant.clone();
-            updated.id = existing.id;
-            updated.created_at = existing.created_at;
-            if updated.updated_at < updated.created_at {
-                updated.updated_at = updated.created_at;
-            }
-            if updated.validate().is_err() {
-                return Err(StoreError::Denied);
-            }
-            let next_rev = existing_rev.checked_add(1).ok_or(StoreError::Limit)?;
-            let grant_row = Row {
-                id: id_key,
-                owner,
-                body: encode(&updated)?,
-                kind: CONNECTOR_GRANT_KIND,
-                state: if updated.active { "ACTIVE" } else { "REVOKED" },
-                revision: next_rev,
-            };
-            let grant_refs = grant_row.refs();
-            self.0.admit()?;
-            return match table.submit(
-                *Uuid::new_v4().as_bytes(),
-                &Operation::Commit {
-                    changes: &[Change::Update {
-                        row,
-                        version,
-                        values: &grant_refs,
-                    }],
-                },
-            ) {
-                Ok(Outcome::Committed(_)) => Ok(updated),
-                Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-                _ => Err(StoreError::Engine(
-                    "connector grant update outcome unknown".into(),
-                )),
-            };
-        }
-
-        let next_row = snap.next_row.checked_add(1).ok_or(StoreError::Limit)?;
-        let fence = fence_row(self.0.scope, next_row)?;
-        let grant_row = Row {
-            id: id_key,
-            owner,
-            body: encode(grant)?,
-            kind: CONNECTOR_GRANT_KIND,
-            state: if grant.active { "ACTIVE" } else { "REVOKED" },
-            revision: 1,
-        };
-        let fence_refs = fence.refs();
-        let grant_refs = grant_row.refs();
-        self.0.admit()?;
-        match table.submit(
-            *Uuid::new_v4().as_bytes(),
-            &Operation::Commit {
-                changes: &[
-                    Change::Update {
-                        row: FENCE_ROW,
-                        version: snap.fence_version,
-                        values: &fence_refs,
-                    },
-                    Change::Insert {
-                        row: snap.next_row,
-                        values: &grant_refs,
-                    },
-                ],
-            },
-        ) {
-            Ok(Outcome::Committed(_)) => Ok(grant.clone()),
-            Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine(
-                "connector grant commit outcome unknown".into(),
-            )),
-        }
-    }
-
-    pub fn get_pilot_grant(
-        &self,
-        ctx: &ShipContext,
-        pilot_id: Uuid,
-        connector_id: Uuid,
-    ) -> Result<Option<arcum_domain::connectors::ConnectorPilotGrant>, StoreError> {
-        self.verify_ctx(ctx)?;
-        if pilot_id.is_nil() || connector_id.is_nil() {
-            return Err(StoreError::Denied);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let key = Self::grant_key(pilot_id, connector_id);
-        self.0.admit()?;
-        let Some(row) = table
-            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(&key))
-            .map_err(engine)?
-        else {
-            return Ok(None);
-        };
-        validate_intent_row(row, snap.next_row)?;
-        self.0.admit()?;
-        let bytes = match table
-            .read(*Uuid::new_v4().as_bytes(), row, &[0, 1, 2, 3, 4, 5])
-            .map_err(engine)?
-        {
-            Outcome::Data { version, bytes } if version > 0 => bytes,
-            Outcome::Missing => return Ok(None),
-            _ => return Err(StoreError::Decode),
-        };
-        let values = decode_scalars(&bytes).map_err(|_| StoreError::Decode)?;
-        let owner = Self::grant_owner(ctx.ship_id());
-        let (id, rec, _, _) = decode::<arcum_domain::connectors::ConnectorPilotGrant>(
-            &values,
-            &owner,
-            CONNECTOR_GRANT_KIND,
-        )?;
-        if rec.ship_id != ctx.ship_id()
-            || rec.pilot_id != pilot_id
-            || rec.connector_id != connector_id
-            || id != key
-            || rec.validate().is_err()
-        {
-            return Err(StoreError::Denied);
-        }
-        Ok(Some(rec))
-    }
-
-    pub fn list_pilot_grants(
-        &self,
-        ctx: &ShipContext,
-    ) -> Result<Vec<arcum_domain::connectors::ConnectorPilotGrant>, StoreError> {
-        self.verify_ctx(ctx)?;
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let owner = Self::grant_owner(ctx.ship_id());
-        self.0.admit()?;
-        let rows = match table
-            .submit_paginated(
-                *Uuid::new_v4().as_bytes(),
-                &Operation::Match {
-                    columns: &[0, 1, 2, 3, 4, 5],
-                    filter: Filter {
-                        column: 1,
-                        compare: Compare::Equal,
-                        value: ScalarRef::Text(&owner),
-                    },
-                    limit: LIST_LIMIT,
-                },
-            )
-            .map_err(engine)?
-        {
-            Outcome::Missing => Vec::new(),
-            Outcome::Data { bytes, .. } => {
-                decode_matches(&bytes).map_err(|_| StoreError::Decode)?
-            }
-            _ => return Err(StoreError::Decode),
-        };
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for row in rows {
-            validate_intent_row(row.row, snap.next_row)?;
-            let (id, rec, _, _) = decode::<arcum_domain::connectors::ConnectorPilotGrant>(
-                &row.values,
-                &owner,
-                CONNECTOR_GRANT_KIND,
-            )?;
-            if rec.ship_id != ctx.ship_id()
-                || id != Self::grant_key(rec.pilot_id, rec.connector_id)
-                || rec.validate().is_err()
-                || !seen.insert(rec.id)
-            {
-                return Err(StoreError::Denied);
-            }
-            out.push(rec);
-        }
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        Ok(out)
-    }
-
-    pub fn record_invocation_log(
-        &self,
-        ctx: &ShipContext,
-        log: &arcum_domain::connectors::ConnectorInvocationLog,
-    ) -> Result<arcum_domain::connectors::ConnectorInvocationLog, StoreError> {
-        self.verify_ctx(ctx)?;
-        if log.ship_id != ctx.ship_id() || log.validate().is_err() {
-            return Err(StoreError::Denied);
-        }
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let id_key = format!("@clog/{}", log.id);
-        self.0.admit()?;
-        if table
-            .locate(*Uuid::new_v4().as_bytes(), 0, ScalarRef::Text(&id_key))
-            .map_err(engine)?
-            .is_some()
-        {
-            return Err(StoreError::Conflict);
-        }
-        let next_row = snap.next_row.checked_add(1).ok_or(StoreError::Limit)?;
-        let fence = fence_row(self.0.scope, next_row)?;
-        let log_row = Row {
-            id: id_key,
-            owner: Self::log_owner(log.ship_id),
-            body: encode(log)?,
-            kind: CONNECTOR_LOG_KIND,
-            state: "ACTIVE",
-            revision: 1,
-        };
-        let fence_refs = fence.refs();
-        let log_refs = log_row.refs();
-        self.0.admit()?;
-        match table.submit(
-            *Uuid::new_v4().as_bytes(),
-            &Operation::Commit {
-                changes: &[
-                    Change::Update {
-                        row: FENCE_ROW,
-                        version: snap.fence_version,
-                        values: &fence_refs,
-                    },
-                    Change::Insert {
-                        row: snap.next_row,
-                        values: &log_refs,
-                    },
-                ],
-            },
-        ) {
-            Ok(Outcome::Committed(_)) => Ok(log.clone()),
-            Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine(
-                "invocation log commit outcome unknown".into(),
-            )),
-        }
-    }
-
-    pub fn list_invocation_logs(
-        &self,
-        ctx: &ShipContext,
-        limit: usize,
-    ) -> Result<Vec<arcum_domain::connectors::ConnectorInvocationLog>, StoreError> {
-        self.verify_ctx(ctx)?;
-        let snap = self.0.snapshot(self.0.scope)?;
-        let table = self
-            .0
-            .session
-            .bind(MEMBERSHIP_TABLE)
-            .map_err(|_| StoreError::Contract)?;
-        let owner = Self::log_owner(ctx.ship_id());
-        self.0.admit()?;
-        let rows = match table
-            .submit_paginated(
-                *Uuid::new_v4().as_bytes(),
-                &Operation::Match {
-                    columns: &[0, 1, 2, 3, 4, 5],
-                    filter: Filter {
-                        column: 1,
-                        compare: Compare::Equal,
-                        value: ScalarRef::Text(&owner),
-                    },
-                    limit: LIST_LIMIT,
-                },
-            )
-            .map_err(engine)?
-        {
-            Outcome::Missing => Vec::new(),
-            Outcome::Data { bytes, .. } => {
-                decode_matches(&bytes).map_err(|_| StoreError::Decode)?
-            }
-            _ => return Err(StoreError::Decode),
-        };
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for row in rows {
-            validate_intent_row(row.row, snap.next_row)?;
-            let (id, rec, _, _) = decode::<arcum_domain::connectors::ConnectorInvocationLog>(
-                &row.values,
-                &owner,
-                CONNECTOR_LOG_KIND,
-            )?;
-            if rec.ship_id != ctx.ship_id()
-                || id != format!("@clog/{}", rec.id)
-                || rec.validate().is_err()
-                || !seen.insert(rec.id)
-            {
-                return Err(StoreError::Denied);
-            }
-            out.push(rec);
-        }
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        if limit > 0 && out.len() > limit {
-            out.truncate(limit);
-        }
-        Ok(out)
-    }
-
-    /// Enforce per-Pilot connector grant authorization, per-minute rate limit,
-    /// monthly token & spend limits, and Ship-wide db-commercial ceilings.
-    pub fn authorize_connector_invocation(
-        &self,
-        ctx: &ShipContext,
-        connector_id: Uuid,
-        tool_name: &str,
-        estimated_tokens: u64,
-        estimated_spend_cents: u64,
-        commercial_limits: Option<(u64, u64)>,
+        account_id: Uuid,
+        account_kind: AccountKind,
+        handle: &str,
+        display_name: &str,
+        password: &str,
+        membership_type: MembershipType,
+        membership_level: MembershipLevel,
         now: u64,
-    ) -> Result<Result<(), arcum_domain::connectors::ConnectorGrantDenial>, StoreError> {
-        use arcum_domain::connectors::ConnectorGrantDenial;
-        self.verify_ctx(ctx)?;
-        let grant_opt = self.get_pilot_grant(ctx, ctx.user_id(), connector_id)?;
-        let active_grant = match ctx.role() {
-            arcum_domain::ship::ShipRole::Master => grant_opt.filter(|g| g.is_active_at(now)),
-            arcum_domain::ship::ShipRole::Crew => match grant_opt {
-                Some(g) if g.is_active_at(now) => Some(g),
-                _ => return Ok(Err(ConnectorGrantDenial::NoActiveGrant)),
-            },
+    ) -> Result<Account, StoreError> {
+        let cred = PasswordHash::hash_password(password).map_err(|_| StoreError::Denied)?;
+        let account = Account::new(
+            account_id,
+            account_kind,
+            handle,
+            display_name,
+            cred,
+            membership_type,
+            membership_level,
+            now,
+        )
+        .map_err(|_| StoreError::Denied)?;
+        let f = self.rack.fence()?;
+        let existing = self.rack.list::<Account>(&f, ACCOUNT_KIND)?;
+        if existing
+            .iter()
+            .any(|a| a.value.account_id == account_id || a.value.handle == account.handle)
+        {
+            return Err(StoreError::Conflict);
+        }
+        let row = Row::new(
+            self.rack.scope,
+            format!("@account/{}", account.account_id),
+            ACCOUNT_KIND,
+            &account,
+            1,
+        )?;
+        self.rack.commit(&f, vec![], vec![row])?;
+        Ok(account)
+    }
+
+    pub fn get_account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
+        let f = self.rack.fence()?;
+        let rec = self
+            .rack
+            .get::<Account>(&f, &format!("@account/{account_id}"), ACCOUNT_KIND)?;
+        self.rack.check(&f)?;
+        Ok(rec.map(|r| r.value))
+    }
+
+    pub fn find_account_by_handle(&self, handle: &str) -> Result<Option<Account>, StoreError> {
+        let normalized = normalize_handle(handle).map_err(|_| StoreError::Denied)?;
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<Account>(&f, ACCOUNT_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all
+            .into_iter()
+            .find(|a| a.value.handle == normalized)
+            .map(|a| a.value))
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<Account>(&f, ACCOUNT_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all.into_iter().map(|a| a.value).collect())
+    }
+
+    /// Authenticate with handle + password and mint a session token.
+    /// Banned or deleted accounts are refused immediately.
+    pub fn login_with_credentials(
+        &self,
+        handle: &str,
+        password: &str,
+        ttl_secs: u64,
+        now: u64,
+    ) -> Result<(Account, String, AccountSession), StoreError> {
+        let normalized = normalize_handle(handle).map_err(|_| StoreError::Denied)?;
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<Account>(&f, ACCOUNT_KIND)?;
+        let Some(stored) = all.into_iter().find(|a| a.value.handle == normalized) else {
+            return Err(StoreError::Denied);
         };
-        if let Some(ref g) = active_grant {
-            if !g.allows_tool(tool_name) {
-                return Ok(Err(ConnectorGrantDenial::ToolNotAllowed));
-            }
-        }
-        let logs = self.list_invocation_logs(ctx, 0)?;
-        let minute_cutoff = now.saturating_sub(60);
-        let month_cutoff = now.saturating_sub(30 * 86_400);
+        stored
+            .value
+            .verify_login(password)
+            .map_err(|_| StoreError::Denied)?;
 
-        if let Some(ref g) = active_grant {
-            let mut req_1m: u64 = 0;
-            let mut tok_30d: u64 = 0;
-            let mut spend_30d: u64 = 0;
-            for l in &logs {
-                if l.pilot_id == ctx.user_id() && l.connector_id == connector_id && l.status == "ok"
-                {
-                    if l.created_at >= minute_cutoff {
-                        req_1m = req_1m.saturating_add(l.request_count);
-                    }
-                    if l.created_at >= month_cutoff {
-                        tok_30d = tok_30d.saturating_add(l.tokens_used);
-                        spend_30d = spend_30d.saturating_add(l.spend_cents);
-                    }
+        let raw_token = random_session_token();
+        let token_hash_hex = sha256_hex(&raw_token);
+        let ttl = if ttl_secs == 0 {
+            DEFAULT_SESSION_TTL_SECS
+        } else {
+            ttl_secs.min(30 * 24 * 60 * 60)
+        };
+        let session = AccountSession {
+            session_id: Uuid::new_v4(),
+            account_id: stored.value.account_id,
+            token_hash_hex: token_hash_hex.clone(),
+            created_at: now,
+            expires_at: now.saturating_add(ttl),
+            active: true,
+        };
+        let row = Row::new(
+            self.rack.scope,
+            format!("@session/{token_hash_hex}"),
+            SESSION_KIND,
+            &session,
+            1,
+        )?;
+        self.rack.commit(&f, vec![], vec![row])?;
+        Ok((stored.value, raw_token, session))
+    }
+
+    /// Verify a session token. Fails closed if expired, revoked, or if the account is banned.
+    pub fn verify_session(
+        &self,
+        raw_token: &str,
+        now: u64,
+    ) -> Result<(Account, AccountSession), StoreError> {
+        if raw_token.len() != 64 {
+            return Err(StoreError::Denied);
+        }
+        let token_hash_hex = sha256_hex(raw_token);
+        let f = self.rack.fence()?;
+        let Some(sess) =
+            self.rack
+                .get::<AccountSession>(&f, &format!("@session/{token_hash_hex}"), SESSION_KIND)?
+        else {
+            return Err(StoreError::Denied);
+        };
+        if !sess.value.active || now >= sess.value.expires_at {
+            return Err(StoreError::Denied);
+        }
+        let Some(acc) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{}", sess.value.account_id),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Denied);
+        };
+        acc.value.ensure_active().map_err(|_| StoreError::Denied)?;
+        self.rack.check(&f)?;
+        Ok((acc.value, sess.value))
+    }
+
+    /// Admin action: ban an account and record an Admin audit entry.
+    pub fn ban_account(
+        &self,
+        account_id: Uuid,
+        admin_account_id: Uuid,
+        reason: Option<String>,
+        now: u64,
+    ) -> Result<Account, StoreError> {
+        if admin_account_id.is_nil() || now == 0 {
+            return Err(StoreError::Denied);
+        }
+        let f = self.rack.fence()?;
+        let Some(mut stored) =
+            self.rack
+                .get::<Account>(&f, &format!("@account/{account_id}"), ACCOUNT_KIND)?
+        else {
+            return Err(StoreError::Missing);
+        };
+        stored.value.status = AccountStatus::Banned;
+        stored.value.ban_reason = reason.clone();
+        stored.value.banned_by = Some(admin_account_id);
+        stored.value.banned_at = Some(now);
+        stored.value.revision = stored.value.revision.saturating_add(1);
+
+        let audit = AdminAccountAudit {
+            audit_id: Uuid::new_v4(),
+            admin_account_id,
+            target_account_id: account_id,
+            action: "ban_account".into(),
+            detail: reason,
+            occurred_at: now,
+        };
+        let acc_row = Row::new(
+            self.rack.scope,
+            format!("@account/{account_id}"),
+            ACCOUNT_KIND,
+            &stored.value,
+            stored.rev + 1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@admin-audit/{}", audit.audit_id),
+            ADMIN_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        self.rack
+            .commit(&f, vec![(stored.row, stored.version, acc_row)], vec![audit_row])?;
+        Ok(stored.value)
+    }
+
+    /// Admin action: unban an account and record an Admin audit entry.
+    pub fn unban_account(
+        &self,
+        account_id: Uuid,
+        admin_account_id: Uuid,
+        note: Option<String>,
+        now: u64,
+    ) -> Result<Account, StoreError> {
+        if admin_account_id.is_nil() || now == 0 {
+            return Err(StoreError::Denied);
+        }
+        let f = self.rack.fence()?;
+        let Some(mut stored) =
+            self.rack
+                .get::<Account>(&f, &format!("@account/{account_id}"), ACCOUNT_KIND)?
+        else {
+            return Err(StoreError::Missing);
+        };
+        stored.value.status = AccountStatus::Active;
+        stored.value.ban_reason = None;
+        stored.value.banned_by = None;
+        stored.value.banned_at = None;
+        stored.value.revision = stored.value.revision.saturating_add(1);
+
+        let audit = AdminAccountAudit {
+            audit_id: Uuid::new_v4(),
+            admin_account_id,
+            target_account_id: account_id,
+            action: "unban_account".into(),
+            detail: note,
+            occurred_at: now,
+        };
+        let acc_row = Row::new(
+            self.rack.scope,
+            format!("@account/{account_id}"),
+            ACCOUNT_KIND,
+            &stored.value,
+            stored.rev + 1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@admin-audit/{}", audit.audit_id),
+            ADMIN_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        self.rack
+            .commit(&f, vec![(stored.row, stored.version, acc_row)], vec![audit_row])?;
+        Ok(stored.value)
+    }
+
+    /// Admin action: update an account's MembershipLevel (Lvl1..Lvl4) and MembershipType.
+    pub fn set_membership_level(
+        &self,
+        account_id: Uuid,
+        admin_account_id: Uuid,
+        level: MembershipLevel,
+        membership_type: MembershipType,
+        now: u64,
+    ) -> Result<Account, StoreError> {
+        if admin_account_id.is_nil() || now == 0 {
+            return Err(StoreError::Denied);
+        }
+        let f = self.rack.fence()?;
+        let Some(mut stored) =
+            self.rack
+                .get::<Account>(&f, &format!("@account/{account_id}"), ACCOUNT_KIND)?
+        else {
+            return Err(StoreError::Missing);
+        };
+        stored.value.membership_level = level;
+        stored.value.membership_type = membership_type;
+        stored.value.revision = stored.value.revision.saturating_add(1);
+
+        let audit = AdminAccountAudit {
+            audit_id: Uuid::new_v4(),
+            admin_account_id,
+            target_account_id: account_id,
+            action: "set_membership_level".into(),
+            detail: Some(format!("{level:?}/{membership_type:?}")),
+            occurred_at: now,
+        };
+        let acc_row = Row::new(
+            self.rack.scope,
+            format!("@account/{account_id}"),
+            ACCOUNT_KIND,
+            &stored.value,
+            stored.rev + 1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@admin-audit/{}", audit.audit_id),
+            ADMIN_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        self.rack
+            .commit(&f, vec![(stored.row, stored.version, acc_row)], vec![audit_row])?;
+        Ok(stored.value)
+    }
+
+    /// Create a new Ship. Refuses Lvl1 (Spectator) accounts. Creator becomes the single Master.
+    pub fn create_ship(
+        &self,
+        owner_account_id: Uuid,
+        ship_id: Uuid,
+        name: &str,
+        now: u64,
+    ) -> Result<(ShipRecord, ShipMembership), StoreError> {
+        let f = self.rack.fence()?;
+        let Some(owner) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{owner_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+        owner
+            .value
+            .ensure_can_create_ship()
+            .map_err(|_| StoreError::Denied)?;
+
+        if self
+            .rack
+            .get::<ShipRecord>(&f, &format!("@ship/{ship_id}"), SHIP_KIND)?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+
+        let ship = ShipRecord::new(ship_id, name, owner_account_id, now)
+            .map_err(|_| StoreError::Denied)?;
+        let pilot_kind = account_kind_to_pilot(owner.value.account_kind);
+        let master_membership = ShipMembership {
+            id: Uuid::new_v4(),
+            user_id: owner_account_id,
+            ship_id,
+            role: ShipRole::Master,
+            pilot_kind,
+            active: true,
+            revision: 1,
+            assigned_by: Some(owner_account_id),
+            assigned_by_kind: Some(pilot_kind),
+        };
+        let audit = CrewAuditEvent {
+            event_id: Uuid::new_v4(),
+            ship_id,
+            action: CrewAuditAction::ShipCreated,
+            target_account_id: owner_account_id,
+            registrar_account_id: owner_account_id,
+            registrar_kind: pilot_kind,
+            occurred_at: now,
+            invitation_id: None,
+        };
+
+        let ship_row = Row::new(
+            self.rack.scope,
+            format!("@ship/{ship_id}"),
+            SHIP_KIND,
+            &ship,
+            1,
+        )?;
+        let mem_row = Row::new(
+            self.rack.scope,
+            format!("@membership/{ship_id}/{owner_account_id}"),
+            MEMBERSHIP_KIND,
+            &master_membership,
+            1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@crew-audit/{}", audit.event_id),
+            CREW_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        self.rack
+            .commit(&f, vec![], vec![ship_row, mem_row, audit_row])?;
+        Ok((ship, master_membership))
+    }
+
+    pub fn get_ship(&self, ship_id: Uuid) -> Result<Option<ShipRecord>, StoreError> {
+        let f = self.rack.fence()?;
+        let rec = self
+            .rack
+            .get::<ShipRecord>(&f, &format!("@ship/{ship_id}"), SHIP_KIND)?;
+        self.rack.check(&f)?;
+        Ok(rec.map(|r| r.value))
+    }
+
+    /// Update a Ship's server counts while enforcing its Master's MembershipLevel server slot limit.
+    pub fn set_ship_server_counts(
+        &self,
+        ship_id: Uuid,
+        master_account_id: Uuid,
+        owned_servers: u32,
+        rented_servers: u32,
+        cfg: ShipTypeConfig,
+    ) -> Result<(ShipRecord, Option<ShipType>), StoreError> {
+        let f = self.rack.fence()?;
+        let Some(mut ship) =
+            self.rack
+                .get::<ShipRecord>(&f, &format!("@ship/{ship_id}"), SHIP_KIND)?
+        else {
+            return Err(StoreError::Missing);
+        };
+        if ship.value.owner_account_id != master_account_id {
+            return Err(StoreError::Denied);
+        }
+        let Some(master) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{master_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+        master
+            .value
+            .check_server_slots(0, owned_servers)
+            .map_err(|_| StoreError::Denied)?;
+
+        ship.value.owned_server_count = owned_servers;
+        ship.value.rented_server_count = rented_servers;
+        ship.value.revision = ship.value.revision.saturating_add(1);
+        let st = derive_ship_type(owned_servers, rented_servers, cfg);
+
+        let row = Row::new(
+            self.rack.scope,
+            format!("@ship/{ship_id}"),
+            SHIP_KIND,
+            &ship.value,
+            ship.rev + 1,
+        )?;
+        self.rack
+            .commit(&f, vec![(ship.row, ship.version, row)], vec![])?;
+        Ok((ship.value, st))
+    }
+
+    fn require_active_master(
+        &self,
+        f: &Fence,
+        ship_id: Uuid,
+        actor_account_id: Uuid,
+    ) -> Result<(Account, ShipMembership), StoreError> {
+        let Some(actor) = self.rack.get::<Account>(
+            f,
+            &format!("@account/{actor_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Denied);
+        };
+        actor.value.ensure_active().map_err(|_| StoreError::Denied)?;
+        let Some(mem) = self.rack.get::<ShipMembership>(
+            f,
+            &format!("@membership/{ship_id}/{actor_account_id}"),
+            MEMBERSHIP_KIND,
+        )?
+        else {
+            return Err(StoreError::Denied);
+        };
+        if !mem.value.active || mem.value.role != ShipRole::Master {
+            return Err(StoreError::Denied);
+        }
+        Ok((actor.value, mem.value))
+    }
+
+    /// Master invites an existing active account to join the Ship as Crew (one-use, expiring).
+    pub fn invite_crew(
+        &self,
+        ship_id: Uuid,
+        master_account_id: Uuid,
+        invited_account_id: Uuid,
+        ttl_secs: Option<u64>,
+        now: u64,
+    ) -> Result<CrewInvitation, StoreError> {
+        let f = self.rack.fence()?;
+        let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
+        let Some(target) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{invited_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+        target.value.ensure_active().map_err(|_| StoreError::Denied)?;
+
+        let ttl = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
+        let registrar_kind = account_kind_to_pilot(master.account_kind);
+        let inv = CrewInvitation::issue(
+            Uuid::new_v4(),
+            ship_id,
+            invited_account_id,
+            master_account_id,
+            registrar_kind,
+            now,
+            now.saturating_add(ttl),
+        )
+        .map_err(|_| StoreError::Denied)?;
+
+        let audit = CrewAuditEvent {
+            event_id: Uuid::new_v4(),
+            ship_id,
+            action: CrewAuditAction::InviteIssued,
+            target_account_id: invited_account_id,
+            registrar_account_id: master_account_id,
+            registrar_kind,
+            occurred_at: now,
+            invitation_id: Some(inv.invitation_id),
+        };
+        let inv_row = Row::new(
+            self.rack.scope,
+            format!("@invite/{}", inv.invitation_id),
+            INVITE_KIND,
+            &inv,
+            1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@crew-audit/{}", audit.event_id),
+            CREW_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        self.rack.commit(&f, vec![], vec![inv_row, audit_row])?;
+        Ok(inv)
+    }
+
+    /// Invitee accepts a one-use, non-expired Crew invitation.
+    pub fn accept_invite(
+        &self,
+        invitation_id: Uuid,
+        actor_account_id: Uuid,
+        now: u64,
+    ) -> Result<(CrewInvitation, ShipMembership), StoreError> {
+        let f = self.rack.fence()?;
+        let Some(actor) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{actor_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Denied);
+        };
+        actor.value.ensure_active().map_err(|_| StoreError::Denied)?;
+
+        let Some(mut inv_stored) = self.rack.get::<CrewInvitation>(
+            &f,
+            &format!("@invite/{invitation_id}"),
+            INVITE_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+
+        inv_stored
+            .value
+            .accept(actor_account_id, now)
+            .map_err(|_| StoreError::Denied)?;
+
+        let ship_id = inv_stored.value.ship_id;
+        let mem_key = format!("@membership/{ship_id}/{actor_account_id}");
+        let existing_mem = self
+            .rack
+            .get::<ShipMembership>(&f, &mem_key, MEMBERSHIP_KIND)?;
+
+        let mut updates = Vec::new();
+        let mut inserts = Vec::new();
+
+        let inv_row = Row::new(
+            self.rack.scope,
+            format!("@invite/{invitation_id}"),
+            INVITE_KIND,
+            &inv_stored.value,
+            inv_stored.rev + 1,
+        )?;
+        updates.push((inv_stored.row, inv_stored.version, inv_row));
+
+        let membership = match existing_mem {
+            Some(mut m) => {
+                if m.value.role == ShipRole::Master {
+                    return Err(StoreError::Conflict);
                 }
+                m.value.active = true;
+                m.value.assigned_by = Some(inv_stored.value.invited_by_account_id);
+                m.value.assigned_by_kind = Some(inv_stored.value.registrar_kind);
+                m.value.revision = m.value.revision.saturating_add(1);
+                let row = Row::new(
+                    self.rack.scope,
+                    mem_key,
+                    MEMBERSHIP_KIND,
+                    &m.value,
+                    m.rev + 1,
+                )?;
+                updates.push((m.row, m.version, row));
+                m.value
             }
-            if g.rate_limit_per_min > 0
-                && req_1m.saturating_add(1) > u64::from(g.rate_limit_per_min)
-            {
-                return Ok(Err(ConnectorGrantDenial::RateLimited));
+            None => {
+                let m = ShipMembership {
+                    id: Uuid::new_v4(),
+                    user_id: actor_account_id,
+                    ship_id,
+                    role: ShipRole::Crew,
+                    pilot_kind: account_kind_to_pilot(actor.value.account_kind),
+                    active: true,
+                    revision: 1,
+                    assigned_by: Some(inv_stored.value.invited_by_account_id),
+                    assigned_by_kind: Some(inv_stored.value.registrar_kind),
+                };
+                let row = Row::new(self.rack.scope, mem_key, MEMBERSHIP_KIND, &m, 1)?;
+                inserts.push(row);
+                m
             }
-            if g.token_limit_monthly > 0
-                && tok_30d.saturating_add(estimated_tokens) > g.token_limit_monthly
-            {
-                return Ok(Err(ConnectorGrantDenial::TokenQuotaExceeded));
-            }
-            if g.spend_limit_cents_monthly > 0
-                && spend_30d.saturating_add(estimated_spend_cents) > g.spend_limit_cents_monthly
-            {
-                return Ok(Err(ConnectorGrantDenial::SpendLimitExceeded));
-            }
-        }
+        };
 
-        if let Some((req_limit, tok_limit)) = commercial_limits {
-            let mut ship_req_30d: u64 = 0;
-            let mut ship_tok_30d: u64 = 0;
-            for l in &logs {
-                if l.status == "ok" && l.created_at >= month_cutoff {
-                    ship_req_30d = ship_req_30d.saturating_add(l.request_count);
-                    ship_tok_30d = ship_tok_30d.saturating_add(l.tokens_used);
+        let audit = CrewAuditEvent {
+            event_id: Uuid::new_v4(),
+            ship_id,
+            action: CrewAuditAction::InviteAccepted,
+            target_account_id: actor_account_id,
+            registrar_account_id: inv_stored.value.invited_by_account_id,
+            registrar_kind: inv_stored.value.registrar_kind,
+            occurred_at: now,
+            invitation_id: Some(invitation_id),
+        };
+        inserts.push(Row::new(
+            self.rack.scope,
+            format!("@crew-audit/{}", audit.event_id),
+            CREW_AUDIT_KIND,
+            &audit,
+            1,
+        )?);
+        self.rack.commit(&f, updates, inserts)?;
+        Ok((inv_stored.value, membership))
+    }
+
+    /// Master directly assigns an existing active account to the Ship as Crew.
+    pub fn assign_crew(
+        &self,
+        ship_id: Uuid,
+        master_account_id: Uuid,
+        target_account_id: Uuid,
+        now: u64,
+    ) -> Result<ShipMembership, StoreError> {
+        if master_account_id == target_account_id {
+            return Err(StoreError::Conflict);
+        }
+        let f = self.rack.fence()?;
+        let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
+        let Some(target) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{target_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+        target.value.ensure_active().map_err(|_| StoreError::Denied)?;
+
+        let registrar_kind = account_kind_to_pilot(master.account_kind);
+        let mem_key = format!("@membership/{ship_id}/{target_account_id}");
+        let existing = self
+            .rack
+            .get::<ShipMembership>(&f, &mem_key, MEMBERSHIP_KIND)?;
+
+        let mut updates = Vec::new();
+        let mut inserts = Vec::new();
+        let membership = match existing {
+            Some(mut m) => {
+                if m.value.role == ShipRole::Master {
+                    return Err(StoreError::Conflict);
                 }
+                m.value.active = true;
+                m.value.assigned_by = Some(master_account_id);
+                m.value.assigned_by_kind = Some(registrar_kind);
+                m.value.revision = m.value.revision.saturating_add(1);
+                let row = Row::new(
+                    self.rack.scope,
+                    mem_key,
+                    MEMBERSHIP_KIND,
+                    &m.value,
+                    m.rev + 1,
+                )?;
+                updates.push((m.row, m.version, row));
+                m.value
             }
-            if req_limit > 0 && ship_req_30d.saturating_add(1) > req_limit {
-                return Ok(Err(ConnectorGrantDenial::CommercialRequestQuotaExceeded));
+            None => {
+                let m = ShipMembership {
+                    id: Uuid::new_v4(),
+                    user_id: target_account_id,
+                    ship_id,
+                    role: ShipRole::Crew,
+                    pilot_kind: account_kind_to_pilot(target.value.account_kind),
+                    active: true,
+                    revision: 1,
+                    assigned_by: Some(master_account_id),
+                    assigned_by_kind: Some(registrar_kind),
+                };
+                inserts.push(Row::new(self.rack.scope, mem_key, MEMBERSHIP_KIND, &m, 1)?);
+                m
             }
-            if tok_limit > 0 && ship_tok_30d.saturating_add(estimated_tokens) > tok_limit {
-                return Ok(Err(ConnectorGrantDenial::CommercialTokenQuotaExceeded));
+        };
+
+        let audit = CrewAuditEvent {
+            event_id: Uuid::new_v4(),
+            ship_id,
+            action: CrewAuditAction::CrewAssigned,
+            target_account_id,
+            registrar_account_id: master_account_id,
+            registrar_kind,
+            occurred_at: now,
+            invitation_id: None,
+        };
+        inserts.push(Row::new(
+            self.rack.scope,
+            format!("@crew-audit/{}", audit.event_id),
+            CREW_AUDIT_KIND,
+            &audit,
+            1,
+        )?);
+        self.rack.commit(&f, updates, inserts)?;
+        Ok(membership)
+    }
+
+    /// Master revokes a Crew member. Refuses revoking the sole Master.
+    pub fn revoke_crew(
+        &self,
+        ship_id: Uuid,
+        master_account_id: Uuid,
+        target_account_id: Uuid,
+        now: u64,
+    ) -> Result<ShipMembership, StoreError> {
+        let f = self.rack.fence()?;
+        let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
+        let mem_key = format!("@membership/{ship_id}/{target_account_id}");
+        let Some(mut m) = self
+            .rack
+            .get::<ShipMembership>(&f, &mem_key, MEMBERSHIP_KIND)?
+        else {
+            return Err(StoreError::Missing);
+        };
+        if m.value.role == ShipRole::Master {
+            return Err(StoreError::Denied);
+        }
+        m.value.active = false;
+        m.value.revision = m.value.revision.saturating_add(1);
+
+        let registrar_kind = account_kind_to_pilot(master.account_kind);
+        let audit = CrewAuditEvent {
+            event_id: Uuid::new_v4(),
+            ship_id,
+            action: CrewAuditAction::CrewRevoked,
+            target_account_id,
+            registrar_account_id: master_account_id,
+            registrar_kind,
+            occurred_at: now,
+            invitation_id: None,
+        };
+        let mem_row = Row::new(
+            self.rack.scope,
+            mem_key,
+            MEMBERSHIP_KIND,
+            &m.value,
+            m.rev + 1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@crew-audit/{}", audit.event_id),
+            CREW_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        self.rack
+            .commit(&f, vec![(m.row, m.version, mem_row)], vec![audit_row])?;
+        Ok(m.value)
+    }
+
+    pub fn list_ship_memberships(&self, ship_id: Uuid) -> Result<Vec<ShipMembership>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<ShipMembership>(&f, MEMBERSHIP_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|m| m.ship_id == ship_id)
+            .collect())
+    }
+
+    pub fn list_account_memberships(
+        &self,
+        account_id: Uuid,
+    ) -> Result<Vec<ShipMembership>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<ShipMembership>(&f, MEMBERSHIP_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|m| m.user_id == account_id && m.active)
+            .collect())
+    }
+
+    pub fn derive_account_role(&self, account_id: Uuid) -> Result<AccountRole, StoreError> {
+        let memberships = self.list_account_memberships(account_id)?;
+        let roles: Vec<ShipRole> = memberships.iter().map(|m| m.role).collect();
+        Ok(derive_account_role(&roles))
+    }
+
+    pub fn list_account_ships(
+        &self,
+        account_id: Uuid,
+    ) -> Result<Vec<(ShipRecord, ShipRole)>, StoreError> {
+        let f = self.rack.fence()?;
+        let memberships = self.rack.list::<ShipMembership>(&f, MEMBERSHIP_KIND)?;
+        let ships = self.rack.list::<ShipRecord>(&f, SHIP_KIND)?;
+        self.rack.check(&f)?;
+        let mut out = Vec::new();
+        for m in memberships
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|m| m.user_id == account_id && m.active)
+        {
+            if let Some(s) = ships.iter().find(|s| s.value.ship_id == m.ship_id) {
+                out.push((s.value.clone(), m.role));
             }
         }
+        Ok(out)
+    }
 
-        Ok(Ok(()))
+    pub fn list_ship_invites(&self, ship_id: Uuid) -> Result<Vec<CrewInvitation>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<CrewInvitation>(&f, INVITE_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|i| i.ship_id == ship_id)
+            .collect())
+    }
+
+    pub fn list_pending_invites_for_account(
+        &self,
+        account_id: Uuid,
+    ) -> Result<Vec<CrewInvitation>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<CrewInvitation>(&f, INVITE_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|i| i.invited_account_id == account_id && i.state == InvitationState::Pending)
+            .collect())
+    }
+
+    pub fn list_crew_audit(&self, ship_id: Uuid) -> Result<Vec<CrewAuditEvent>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<CrewAuditEvent>(&f, CREW_AUDIT_KIND)?;
+        self.rack.check(&f)?;
+        let mut events: Vec<CrewAuditEvent> = all
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|e| e.ship_id == ship_id)
+            .collect();
+        events.sort_by_key(|e| e.occurred_at);
+        Ok(events)
+    }
+
+    // --- Extendable Inventory Type & Network Type Registries ---
+
+    pub fn list_inventory_types(&self) -> Result<Vec<InventoryTypeEntry>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<InventoryTypeEntry>(&f, INV_TYPE_KIND)?;
+        self.rack.check(&f)?;
+        let mut entries: Vec<InventoryTypeEntry> = all.into_iter().map(|r| r.value).collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    pub fn add_inventory_type(
+        &self,
+        name: &str,
+        description: Option<String>,
+        admin_account_id: Uuid,
+        now: u64,
+    ) -> Result<InventoryTypeEntry, StoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 || admin_account_id.is_nil() || now == 0 {
+            return Err(StoreError::Denied);
+        }
+        let f = self.rack.fence()?;
+        let existing = self.rack.list::<InventoryTypeEntry>(&f, INV_TYPE_KIND)?;
+        if existing
+            .iter()
+            .any(|e| e.value.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(StoreError::Conflict);
+        }
+        let entry = InventoryTypeEntry {
+            inventory_type_id: Uuid::new_v4(),
+            name: trimmed.to_string(),
+            description: description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+            is_seed: false,
+            created_by: Some(admin_account_id),
+            active: true,
+            created_at: now,
+        };
+        let row = Row::new(
+            self.rack.scope,
+            format!("@inv-type/{}", entry.inventory_type_id),
+            INV_TYPE_KIND,
+            &entry,
+            1,
+        )?;
+        self.rack.commit(&f, vec![], vec![row])?;
+        Ok(entry)
+    }
+
+    pub fn list_network_types(&self) -> Result<Vec<NetworkTypeEntry>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<NetworkTypeEntry>(&f, NET_TYPE_KIND)?;
+        self.rack.check(&f)?;
+        let mut entries: Vec<NetworkTypeEntry> = all.into_iter().map(|r| r.value).collect();
+        entries.sort_by(|a, b| b.preferred.cmp(&a.preferred).then_with(|| a.name.cmp(&b.name)));
+        Ok(entries)
+    }
+
+    // --- Hanger Applications & Manual Admin Approval ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_hanger_application(
+        &self,
+        applicant_account_id: Uuid,
+        proposed_shop_name: &str,
+        eligibility_method: SellerEligibilityMethod,
+        kyc_documents_ref: Option<Uuid>,
+        jurisdiction: Option<String>,
+        seller_terms_version: u32,
+        now: u64,
+    ) -> Result<HangerApplication, StoreError> {
+        let f = self.rack.fence()?;
+        let Some(applicant) = self.rack.get::<Account>(
+            &f,
+            &format!("@account/{applicant_account_id}"),
+            ACCOUNT_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+        applicant
+            .value
+            .ensure_active()
+            .map_err(|_| StoreError::Denied)?;
+
+        let app = HangerApplication::submit(
+            Uuid::new_v4(),
+            applicant_account_id,
+            proposed_shop_name,
+            eligibility_method,
+            kyc_documents_ref,
+            jurisdiction,
+            seller_terms_version,
+            now,
+        )
+        .map_err(|_| StoreError::Denied)?;
+        let row = Row::new(
+            self.rack.scope,
+            format!("@hanger-app/{}", app.application_id),
+            HANGER_APP_KIND,
+            &app,
+            1,
+        )?;
+        self.rack.commit(&f, vec![], vec![row])?;
+        Ok(app)
+    }
+
+    /// Manual Admin review of a HangerApplication.
+    /// Only `HangerReviewDecision::Approve` creates a `Hanger`. Always writes a `HangerApprovalAudit`.
+    pub fn review_hanger_application(
+        &self,
+        application_id: Uuid,
+        admin_account_id: Uuid,
+        decision: HangerReviewDecision,
+        note: Option<String>,
+        now: u64,
+    ) -> Result<(HangerApplication, HangerApprovalAudit, Option<Hanger>), StoreError> {
+        let f = self.rack.fence()?;
+        let Some(mut stored) = self.rack.get::<HangerApplication>(
+            &f,
+            &format!("@hanger-app/{application_id}"),
+            HANGER_APP_KIND,
+        )?
+        else {
+            return Err(StoreError::Missing);
+        };
+
+        let audit_id = Uuid::new_v4();
+        let (audit, maybe_hanger) = match decision {
+            HangerReviewDecision::UnderReview => {
+                let audit = stored
+                    .value
+                    .mark_under_review(audit_id, admin_account_id, note, now)
+                    .map_err(|_| StoreError::Conflict)?;
+                (audit, None)
+            }
+            HangerReviewDecision::Approve => {
+                let (hanger, audit) = stored
+                    .value
+                    .approve(audit_id, Uuid::new_v4(), admin_account_id, note, now)
+                    .map_err(|_| StoreError::Conflict)?;
+                (audit, Some(hanger))
+            }
+            HangerReviewDecision::Reject => {
+                let audit = stored
+                    .value
+                    .reject(audit_id, admin_account_id, note, now)
+                    .map_err(|_| StoreError::Conflict)?;
+                (audit, None)
+            }
+        };
+
+        let app_row = Row::new(
+            self.rack.scope,
+            format!("@hanger-app/{application_id}"),
+            HANGER_APP_KIND,
+            &stored.value,
+            stored.rev + 1,
+        )?;
+        let audit_row = Row::new(
+            self.rack.scope,
+            format!("@hanger-audit/{}", audit.audit_id),
+            HANGER_AUDIT_KIND,
+            &audit,
+            1,
+        )?;
+        let mut inserts = vec![audit_row];
+        if let Some(ref hanger) = maybe_hanger {
+            inserts.push(Row::new(
+                self.rack.scope,
+                format!("@hanger/{}", hanger.hanger_id),
+                HANGER_KIND,
+                hanger,
+                1,
+            )?);
+        }
+        self.rack
+            .commit(&f, vec![(stored.row, stored.version, app_row)], inserts)?;
+        Ok((stored.value, audit, maybe_hanger))
+    }
+
+    pub fn list_hanger_applications(&self) -> Result<Vec<HangerApplication>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<HangerApplication>(&f, HANGER_APP_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all.into_iter().map(|r| r.value).collect())
+    }
+
+    pub fn list_hangers(&self) -> Result<Vec<Hanger>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<Hanger>(&f, HANGER_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all.into_iter().map(|r| r.value).collect())
+    }
+
+    pub fn list_hanger_audits(
+        &self,
+        application_id: Uuid,
+    ) -> Result<Vec<HangerApprovalAudit>, StoreError> {
+        let f = self.rack.fence()?;
+        let all = self.rack.list::<HangerApprovalAudit>(&f, HANGER_AUDIT_KIND)?;
+        self.rack.check(&f)?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.value)
+            .filter(|a| a.application_id == application_id)
+            .collect())
     }
 }
 
 #[cfg(all(test, not(feature = "native-grid")))]
 mod tests {
     use super::*;
-    use crate::{
-        mapper::RackRoute,
-        ship_authority::bootstrap::{Bootstrap, initialize_empty_ship_lab},
-        vault::{TABLE as VAULT_TABLE, VaultKey, VaultStore, initialize_empty_vault_rack},
-    };
-    use arcum_domain::connectors::{
-        ConnectorSource, ConnectorTransport, DynamicToolKind, SecretKind,
-    };
+    use crate::mapper::RackRoute;
+    use libssdb::client::provision_local;
 
-    #[test]
-    fn template_and_custom_connectors_with_dynamic_tools_and_zero_plaintext_in_db_ship() {
-        let dir = std::env::temp_dir().join(format!("arcum-conn-test-{}", Uuid::new_v4()));
-        let ship_conn = libssdb::client::provision_local(
-            &dir.join("db-ship"),
-            "ship",
-            &[(MEMBERSHIP_TABLE, 6)],
-        )
-        .unwrap();
-        let vault_conn = libssdb::client::provision_local_with_profile(
-            &dir.join("db-vault"),
-            "vault",
-            &[(VAULT_TABLE, 6)],
-            Profile::Vault,
-        )
-        .unwrap();
-
-        let ship_id = Uuid::new_v4();
-        let master = Uuid::new_v4();
-        let ship_ep = Endpoint::read(&ship_conn).unwrap();
-        let ship_route = RackRoute {
-            scope: ScopeKey {
-                tenant: ship_id,
-                purpose: Purpose::TenantAuthority,
-                policy_revision: 1,
-            },
+    fn test_store() -> (AccountStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("arcum-acc-store-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = provision_local(&dir.join("db-accounts"), "accounts", &[(TABLE, 6)]).unwrap();
+        let ep = Endpoint::read(&conn).unwrap();
+        let scope = ScopeKey {
+            tenant: Uuid::new_v4(),
+            purpose: Purpose::ZeroAppAccounts,
+            policy_revision: 1,
+        };
+        let route = RackRoute {
+            scope,
             visibility: Visibility::Private,
             protection: Protection::Protected,
-            identity: RackIdentity::from_endpoint(&ship_ep),
+            identity: RackIdentity::from_endpoint(&ep),
         };
-        let vault_ep = Endpoint::read(&vault_conn).unwrap();
-        let vault_route = RackRoute {
-            scope: ScopeKey {
-                tenant: ship_id,
-                purpose: Purpose::TenantCritical,
-                policy_revision: 1,
-            },
-            visibility: Visibility::Private,
-            protection: Protection::Critical,
-            identity: RackIdentity::from_endpoint(&vault_ep),
-        };
-
-        let registry = RouteRegistry::validate_bridge_lab(vec![ship_route, vault_route]).unwrap();
-        initialize_empty_ship_lab(
-            &registry,
-            ship_route.scope,
-            &ship_conn,
-            Bootstrap {
-                master,
-                membership: Uuid::new_v4(),
-                visibility_grant: Uuid::new_v4(),
-                reason: Uuid::new_v4(),
-                now: 1_700_000_000,
-                visibility_expires: 1_700_003_600,
-            },
-            true,
-        )
-        .unwrap();
-        initialize_empty_vault_rack(&registry, vault_route.scope, &vault_conn, true).unwrap();
-
-        let vault_key = dir.join("vault.key");
-        let _ = VaultKey::load_or_create(&vault_key).unwrap();
-        let vault =
-            VaultStore::open(&registry, vault_route.scope, &vault_conn, &vault_key).unwrap();
-
-        let reader = ShipAuthorityReader::open(&registry, ship_route.scope, &ship_conn).unwrap();
-        let ctx = reader
-            .memberships(ship_route.scope)
-            .unwrap()
-            .select(master)
-            .unwrap();
-        let store = ShipConnectorStore::open(&registry, ship_route.scope, &ship_conn).unwrap();
-
-        let raw_secret = b"sk-live-never-in-db-ship-4242";
-        let secret_meta = vault
-            .put_secret(
-                ship_id,
-                "OpenAI Key".into(),
-                SecretKind::ApiKey,
-                raw_secret,
-                1_700_000_000,
-            )
-            .unwrap();
-
-        let template_conn = ConnectorRecord {
-            id: Uuid::new_v4(),
-            ship_id,
-            name: "OpenAI Production".into(),
-            source: ConnectorSource::Template {
-                template_id: "openai-api".into(),
-            },
-            provider: "openai".into(),
-            transport: ConnectorTransport::OpenAiCompatible,
-            endpoint_url: "https://api.openai.com/v1".into(),
-            secret_ref_id: Some(secret_meta.secret_id),
-            enabled: true,
-            created_at: 1_700_000_001,
-            updated_at: 1_700_000_001,
-        };
-        store.create_connector(&ctx, &template_conn).unwrap();
-
-        let custom_conn = ConnectorRecord {
-            id: Uuid::new_v4(),
-            ship_id,
-            name: "Internal MCP Gateway".into(),
-            source: ConnectorSource::Custom,
-            provider: "internal-mcp".into(),
-            transport: ConnectorTransport::McpHttp,
-            endpoint_url: "https://mcp.internal.local/v1".into(),
-            secret_ref_id: None,
-            enabled: true,
-            created_at: 1_700_000_002,
-            updated_at: 1_700_000_002,
-        };
-        store.create_connector(&ctx, &custom_conn).unwrap();
-
-        let list = store.list_connectors(&ctx).unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].id, template_conn.id);
-        assert_eq!(list[1].id, custom_conn.id);
-
-        let model = DynamicToolRecord {
-            id: Uuid::new_v4(),
-            ship_id,
-            connector_id: template_conn.id,
-            name: "gpt-4.1".into(),
-            kind: DynamicToolKind::Model,
-            description: "Reasoning model".into(),
-            input_schema: serde_json::json!({"type": "object", "properties": {"input": {"type": "string"}}}),
-            enabled: true,
-            created_at: 1_700_000_003,
-        };
-        let mcp_tool = DynamicToolRecord {
-            id: Uuid::new_v4(),
-            ship_id,
-            connector_id: custom_conn.id,
-            name: "deploy_release".into(),
-            kind: DynamicToolKind::Tool,
-            description: "Trigger release deployment".into(),
-            input_schema: serde_json::json!({"type": "object", "required": ["version"], "properties": {"version": {"type": "string"}}}),
-            enabled: true,
-            created_at: 1_700_000_004,
-        };
-        store.register_tool(&ctx, &model).unwrap();
-        store.register_tool(&ctx, &mcp_tool).unwrap();
-
-        assert_eq!(
-            store.list_tools(&ctx, template_conn.id).unwrap(),
-            vec![model]
-        );
-        assert_eq!(
-            store.list_tools(&ctx, custom_conn.id).unwrap(),
-            vec![mcp_tool]
-        );
-
-        // Critical invariant: db-ship on disk contains ZERO plaintext secret bytes
-        let ship_table_raw =
-            std::fs::read_to_string(dir.join("db-ship/apps/ship/tables/ship-memberships.json"))
-                .unwrap();
-        assert!(!ship_table_raw.contains("sk-live-never-in-db-ship-4242"));
-        assert!(ship_table_raw.contains(&secret_meta.secret_id.to_string()));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let registry = RouteRegistry::validate_accounts_lab(vec![route]).unwrap();
+        initialize_empty_accounts_rack(&registry, scope, &conn, true, 1_700_000_000).unwrap();
+        let store = AccountStore::open(&registry, scope, &conn).unwrap();
+        (store, dir)
     }
 
     #[test]
-    fn connector_pilot_grants_enforcement_and_metering() {
-        use arcum_domain::connectors::{
-            ConnectorGrantDenial, ConnectorInvocationLog, ConnectorPilotGrant,
-        };
-        use arcum_domain::ship::{PilotKind, ShipMembership, ShipMemberships, ShipRole};
-
-        let dir = std::env::temp_dir().join(format!("arcum-cgrant-test-{}", Uuid::new_v4()));
-        let ship_conn = libssdb::client::provision_local(
-            &dir.join("db-ship"),
-            "ship",
-            &[(MEMBERSHIP_TABLE, 6)],
-        )
-        .unwrap();
-
-        let ship_id = Uuid::new_v4();
-        let master_id = Uuid::new_v4();
-        let ai_pilot_id = Uuid::new_v4();
-        let ship_ep = Endpoint::read(&ship_conn).unwrap();
-        let ship_route = RackRoute {
-            scope: ScopeKey {
-                tenant: ship_id,
-                purpose: Purpose::TenantAuthority,
-                policy_revision: 1,
-            },
-            visibility: Visibility::Private,
-            protection: Protection::Protected,
-            identity: RackIdentity::from_endpoint(&ship_ep),
-        };
-        let registry = RouteRegistry::validate_bridge_lab(vec![ship_route]).unwrap();
-        initialize_empty_ship_lab(
-            &registry,
-            ship_route.scope,
-            &ship_conn,
-            Bootstrap {
-                master: master_id,
-                membership: Uuid::new_v4(),
-                visibility_grant: Uuid::new_v4(),
-                reason: Uuid::new_v4(),
-                now: 1_700_000_000,
-                visibility_expires: 1_700_003_600,
-            },
-            true,
-        )
-        .unwrap();
-
-        let memberships = ShipMemberships::validate(
-            ship_id,
-            1,
-            vec![
-                ShipMembership {
-                    id: Uuid::new_v4(),
-                    user_id: master_id,
-                    ship_id,
-                    role: ShipRole::Master,
-                    pilot_kind: PilotKind::Human,
-                    active: true,
-                    revision: 1,
-                    assigned_by: None,
-                    assigned_by_kind: None,
-                },
-                ShipMembership {
-                    id: Uuid::new_v4(),
-                    user_id: ai_pilot_id,
-                    ship_id,
-                    role: ShipRole::Crew,
-                    pilot_kind: PilotKind::AiAgent,
-                    active: true,
-                    revision: 1,
-                    assigned_by: None,
-                    assigned_by_kind: None,
-                },
-            ],
-        )
-        .unwrap();
-        let master_ctx = memberships.select(master_id).unwrap();
-        let ai_ctx = memberships.select(ai_pilot_id).unwrap();
-        let store = ShipConnectorStore::open(&registry, ship_route.scope, &ship_conn).unwrap();
-
-        let conn = ConnectorRecord {
-            id: Uuid::new_v4(),
-            ship_id,
-            name: "OpenAI".into(),
-            source: ConnectorSource::Template {
-                template_id: "openai-api".into(),
-            },
-            provider: "openai".into(),
-            transport: ConnectorTransport::OpenAiCompatible,
-            endpoint_url: "https://api.openai.com/v1".into(),
-            secret_ref_id: None,
-            enabled: true,
-            created_at: 1_700_000_010,
-            updated_at: 1_700_000_010,
-        };
-        store.create_connector(&master_ctx, &conn).unwrap();
-
+    fn account_first_spectator_ship_crew_ban_and_hanger_flow() {
+        let (store, dir) = test_store();
         let now = 1_700_000_100;
 
-        // 1. Crew / AI Pilot is denied without a grant; Master is allowed.
+        // 1. Register Lvl1 Spectator account (Human)
+        let spec_id = Uuid::new_v4();
+        let spec = store
+            .register_account(
+                spec_id,
+                AccountKind::Human,
+                "spectator1",
+                "Spec One",
+                "secret-pass-1",
+                MembershipType::Subscription,
+                MembershipLevel::Lvl1,
+                now,
+            )
+            .unwrap();
         assert_eq!(
-            store
-                .authorize_connector_invocation(&ai_ctx, conn.id, "gpt-4.1", 100, 1, None, now)
-                .unwrap(),
-            Err(ConnectorGrantDenial::NoActiveGrant)
+            store.derive_account_role(spec.account_id).unwrap(),
+            AccountRole::Spectator
         );
+        // Lvl1 cannot create a Ship
+        assert!(store
+            .create_ship(spec_id, Uuid::new_v4(), "Denied Ship", now)
+            .is_err());
+
+        // 2. Register Lvl2 AI account, create Ship -> becomes sole Master
+        let master_id = Uuid::new_v4();
+        store
+            .register_account(
+                master_id,
+                AccountKind::Ai,
+                "captain.ai",
+                "Captain AI",
+                "secret-pass-2",
+                MembershipType::Purchases,
+                MembershipLevel::Lvl2,
+                now,
+            )
+            .unwrap();
+        let ship_id = Uuid::new_v4();
+        let (ship, master_mem) = store.create_ship(master_id, ship_id, "Alpha Boat", now).unwrap();
+        assert_eq!(ship.owner_account_id, master_id);
+        assert_eq!(master_mem.role, ShipRole::Master);
         assert_eq!(
-            store
-                .authorize_connector_invocation(&master_ctx, conn.id, "gpt-4.1", 100, 1, None, now)
-                .unwrap(),
-            Ok(())
+            store.derive_account_role(master_id).unwrap(),
+            AccountRole::Master
         );
 
-        // 2. Issue grant for AI Pilot with tool allowlist, rate limit = 2/min, token limit = 1000, spend = 50c.
-        let grant = ConnectorPilotGrant {
-            id: Uuid::new_v4(),
-            ship_id,
-            pilot_id: ai_pilot_id,
-            connector_id: conn.id,
-            allowed_tools: vec!["gpt-4.1".into()],
-            rate_limit_per_min: 2,
-            token_limit_monthly: 1000,
-            spend_limit_cents_monthly: 50,
-            expires_at: now + 3600,
-            active: true,
-            created_at: now,
-            updated_at: now,
-        };
-        let saved = store.upsert_pilot_grant(&master_ctx, &grant).unwrap();
-        assert_eq!(store.list_pilot_grants(&master_ctx).unwrap().len(), 1);
-        assert_eq!(saved.pilot_id, ai_pilot_id);
+        // Lvl2 server slot limit: 10 allowed, 11 refused
+        let (_, st) = store
+            .set_ship_server_counts(ship_id, master_id, 10, 0, ShipTypeConfig::default())
+            .unwrap();
+        assert_eq!(st, Some(ShipType::WaterBoat));
+        assert!(store
+            .set_ship_server_counts(ship_id, master_id, 11, 0, ShipTypeConfig::default())
+            .is_err());
 
-        // 3. Tool allowlist enforcement
-        assert_eq!(
-            store
-                .authorize_connector_invocation(&ai_ctx, conn.id, "delete_all", 10, 0, None, now)
-                .unwrap(),
-            Err(ConnectorGrantDenial::ToolNotAllowed)
-        );
-        assert_eq!(
-            store
-                .authorize_connector_invocation(&ai_ctx, conn.id, "gpt-4.1", 400, 10, None, now)
-                .unwrap(),
-            Ok(())
-        );
+        // 3. Invite spectator1 as Crew (registrar is AI Master), accept once
+        let inv = store
+            .invite_crew(ship_id, master_id, spec_id, Some(3600), now)
+            .unwrap();
+        assert_eq!(inv.registrar_kind, PilotKind::AiAgent);
+        let (_, crew_mem) = store
+            .accept_invite(inv.invitation_id, spec_id, now + 10)
+            .unwrap();
+        assert_eq!(crew_mem.role, ShipRole::Crew);
+        assert_eq!(crew_mem.assigned_by, Some(master_id));
+        assert_eq!(crew_mem.assigned_by_kind, Some(PilotKind::AiAgent));
+        assert_eq!(store.derive_account_role(spec_id).unwrap(), AccountRole::Crew);
+        // One-use: second accept fails
+        assert!(store
+            .accept_invite(inv.invitation_id, spec_id, now + 20)
+            .is_err());
 
-        // Record 2 successful invocations in the current minute (total 800 tokens, 20c)
-        for i in 0..2u64 {
-            let log = ConnectorInvocationLog {
-                id: Uuid::new_v4(),
-                ship_id,
-                pilot_id: ai_pilot_id,
-                pilot_kind: PilotKind::AiAgent,
-                connector_id: conn.id,
-                tool_name: "gpt-4.1".into(),
-                status: "ok".into(),
-                latency_ms: 12,
-                request_count: 1,
-                tokens_used: 400,
-                spend_cents: 10,
-                created_at: now + i,
-            };
-            store.record_invocation_log(&ai_ctx, &log).unwrap();
-        }
+        // 4. Cannot revoke sole Master; can revoke Crew
+        assert!(store
+            .revoke_crew(ship_id, master_id, master_id, now + 30)
+            .is_err());
+        let revoked = store
+            .revoke_crew(ship_id, master_id, spec_id, now + 30)
+            .unwrap();
+        assert!(!revoked.active);
         assert_eq!(
-            store.list_invocation_logs(&master_ctx, 10).unwrap().len(),
-            2
+            store.derive_account_role(spec_id).unwrap(),
+            AccountRole::Spectator
         );
 
-        // 4. Rate-limit rejection (3rd request within 60s exceeds 2/min)
-        assert_eq!(
-            store
-                .authorize_connector_invocation(&ai_ctx, conn.id, "gpt-4.1", 50, 1, None, now + 10)
-                .unwrap(),
-            Err(ConnectorGrantDenial::RateLimited)
-        );
+        // 5. Direct assign Crew works and writes audit
+        let assigned = store
+            .assign_crew(ship_id, master_id, spec_id, now + 40)
+            .unwrap();
+        assert!(assigned.active);
+        assert_eq!(assigned.assigned_by, Some(master_id));
+        assert!(store.list_crew_audit(ship_id).unwrap().len() >= 5);
 
-        // 5. After 61s, rate limit clears, but 300 more tokens exceeds 1000 monthly token limit
-        assert_eq!(
-            store
-                .authorize_connector_invocation(&ai_ctx, conn.id, "gpt-4.1", 300, 5, None, now + 70)
-                .unwrap(),
-            Err(ConnectorGrantDenial::TokenQuotaExceeded)
-        );
+        // 6. Login + ban blocks login and invalidates session
+        let (_, token, _) = store
+            .login_with_credentials("spectator1", "secret-pass-1", 3600, now + 50)
+            .unwrap();
+        assert!(store.verify_session(&token, now + 55).is_ok());
+        let admin_id = Uuid::new_v4();
+        store
+            .ban_account(spec_id, admin_id, Some("abuse".into()), now + 60)
+            .unwrap();
+        assert!(store.verify_session(&token, now + 65).is_err());
+        assert!(store
+            .login_with_credentials("spectator1", "secret-pass-1", 3600, now + 70)
+            .is_err());
 
-        // 6. Within token limit (100 tokens) but exceeds 50c spend cap (20 + 35 = 55 > 50)
-        assert_eq!(
-            store
-                .authorize_connector_invocation(
-                    &ai_ctx,
-                    conn.id,
-                    "gpt-4.1",
-                    100,
-                    35,
-                    None,
-                    now + 70
-                )
-                .unwrap(),
-            Err(ConnectorGrantDenial::SpendLimitExceeded)
-        );
+        // 7. Seeded registries & extendable inventory type
+        assert_eq!(store.list_inventory_types().unwrap().len(), 3);
+        assert_eq!(store.list_network_types().unwrap().len(), 2);
+        store
+            .add_inventory_type("FPGA Node", None, admin_id, now + 80)
+            .unwrap();
+        assert_eq!(store.list_inventory_types().unwrap().len(), 4);
 
-        // 7. Within Pilot grant limits, but Ship commercial ceiling (900 tokens) rejects 150 tokens
+        // 8. Hanger application -> only Admin approval creates Hanger
+        let app = store
+            .submit_hanger_application(
+                master_id,
+                "Captain Hosting",
+                SellerEligibilityMethod::SellerTcAccepted,
+                None,
+                None,
+                1,
+                now + 90,
+            )
+            .unwrap();
+        assert!(store.list_hangers().unwrap().is_empty());
+        let (approved_app, audit, hanger) = store
+            .review_hanger_application(
+                app.application_id,
+                admin_id,
+                HangerReviewDecision::Approve,
+                Some("verified".into()),
+                now + 100,
+            )
+            .unwrap();
+        assert!(hanger.is_some());
         assert_eq!(
-            store
-                .authorize_connector_invocation(
-                    &ai_ctx,
-                    conn.id,
-                    "gpt-4.1",
-                    150,
-                    5,
-                    Some((100, 900)),
-                    now + 70
-                )
-                .unwrap(),
-            Err(ConnectorGrantDenial::CommercialTokenQuotaExceeded)
+            approved_app.created_hanger_id,
+            hanger.as_ref().map(|h| h.hanger_id)
         );
-
-        // 8. Commercial request ceiling (2 requests) rejects 3rd request
-        assert_eq!(
-            store
-                .authorize_connector_invocation(
-                    &ai_ctx,
-                    conn.id,
-                    "gpt-4.1",
-                    50,
-                    1,
-                    Some((2, 5000)),
-                    now + 70
-                )
-                .unwrap(),
-            Err(ConnectorGrantDenial::CommercialRequestQuotaExceeded)
-        );
+        assert_eq!(audit.admin_account_id, admin_id);
+        assert_eq!(store.list_hangers().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-// Phase 8 provider configuration is an application binding only. The
-// legacy ConnectorRecord stays disabled so it can never invoke a second
-// local executor. Availability and invocation come from the canonical
-// Mini Horizon AMF catalogue and Guard through the existing upstream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GatewayProviderKind {
-    OpenAi,
-    HuggingFace,
-    LocalLlm,
-}
-impl GatewayProviderKind {
-    pub fn provider(self) -> &'static str {
-        match self {
-            Self::OpenAi => "openai",
-            Self::HuggingFace => "huggingface",
-            Self::LocalLlm => "zero-ai",
-        }
-    }
-    pub fn canonical_provider(self) -> &'static str {
-        match self {
-            Self::OpenAi => "ai.openai",
-            Self::HuggingFace => "ai.huggingface",
-            Self::LocalLlm => "ai.local-llm",
-        }
-    }
-    pub fn requires_secret(self) -> bool {
-        self != Self::LocalLlm
-    }
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GatewayProviderBinding {
-    pub id: Uuid,
-    pub ship: Uuid,
-    pub kind: GatewayProviderKind,
-    pub enabled: bool,
-    pub revision: u64,
-}
-impl ShipConnectorStore {
-    pub fn register_gateway_provider(
-        &self,
-        ctx: &ShipContext,
-        record: &ConnectorRecord,
-        kind: GatewayProviderKind,
-    ) -> Result<GatewayProviderBinding, StoreError> {
-        use super::access::{NativeRows, typed_row};
-        self.verify_ctx(ctx)?;
-        let snap = self.0.snapshot(self.0.scope)?;
-        snap.domain
-            .require_master(ctx)
-            .map_err(|_| StoreError::Denied)?;
-        if record.ship_id != ctx.ship_id()
-            || record.enabled
-            || record.provider != kind.provider()
-            || record.validate().is_err()
-        {
-            return Err(StoreError::Denied);
-        }
-        let binding = GatewayProviderBinding {
-            id: record.id,
-            ship: record.ship_id,
-            kind,
-            enabled: true,
-            revision: 1,
-        };
-        NativeRows(self.0.clone()).commit(
-            &snap,
-            vec![],
-            vec![
-                typed_row(
-                    format!("@connector/{}", record.id),
-                    Self::connector_owner(record.ship_id),
-                    CONNECTOR_KIND,
-                    "DISABLED",
-                    1,
-                    record,
-                )?,
-                typed_row(
-                    format!("@gateway-provider/{}", binding.id),
-                    format!("@gateway-provider/{}", binding.ship),
-                    "GATEWAY_PROVIDER_V1",
-                    "ACTIVE",
-                    1,
-                    &binding,
-                )?,
-            ],
-        )?;
-        Ok(binding)
-    }
-    pub fn gateway_provider(
-        &self,
-        ctx: &ShipContext,
-        id: Uuid,
-    ) -> Result<Option<GatewayProviderBinding>, StoreError> {
-        use super::access::NativeRows;
-        self.verify_ctx(ctx)?;
-        let snap = self.0.snapshot(self.0.scope)?;
-        snap.domain
-            .revalidate(ctx)
-            .map_err(|_| StoreError::Denied)?;
-        let rows = NativeRows(self.0.clone());
-        let Some((stored, revision, state)) = rows.read::<GatewayProviderBinding>(
-            &snap,
-            &format!("@gateway-provider/{id}"),
-            &format!("@gateway-provider/{}", ctx.ship_id()),
-            "GATEWAY_PROVIDER_V1",
-        )?
-        else {
-            return Ok(None);
-        };
-        let b = stored.value;
-        if b.id != id
-            || b.ship != ctx.ship_id()
-            || b.revision != revision
-            || state != if b.enabled { "ACTIVE" } else { "DISABLED" }
-        {
-            return Err(StoreError::Denied);
-        }
-        rows.recheck(&snap)?;
-        Ok(Some(b))
-    }
-    pub fn list_gateway_providers(
-        &self,
-        ctx: &ShipContext,
-    ) -> Result<Vec<GatewayProviderBinding>, StoreError> {
-        use super::access::NativeRows;
-        self.verify_ctx(ctx)?;
-        let snap = self.0.snapshot(self.0.scope)?;
-        snap.domain
-            .revalidate(ctx)
-            .map_err(|_| StoreError::Denied)?;
-        let rows = NativeRows(self.0.clone());
-        let mut result = Vec::new();
-        for (key, stored, revision, state) in rows.list::<GatewayProviderBinding>(
-            &snap,
-            &format!("@gateway-provider/{}", ctx.ship_id()),
-            "GATEWAY_PROVIDER_V1",
-        )? {
-            let b = stored.value;
-            if key != format!("@gateway-provider/{}", b.id)
-                || b.ship != ctx.ship_id()
-                || b.revision != revision
-                || state != if b.enabled { "ACTIVE" } else { "DISABLED" }
-            {
-                return Err(StoreError::Denied);
-            }
-            result.push(b);
-        }
-        rows.recheck(&snap)?;
-        Ok(result)
-    }
-    pub fn disable_gateway_provider(&self, ctx: &ShipContext, id: Uuid) -> Result<(), StoreError> {
-        use super::access::{NativeRows, typed_row};
-        self.verify_ctx(ctx)?;
-        let snap = self.0.snapshot(self.0.scope)?;
-        snap.domain
-            .require_master(ctx)
-            .map_err(|_| StoreError::Denied)?;
-        let rows = NativeRows(self.0.clone());
-        let key = format!("@gateway-provider/{id}");
-        let owner = format!("@gateway-provider/{}", ctx.ship_id());
-        let (stored, revision, state) = rows
-            .read::<GatewayProviderBinding>(&snap, &key, &owner, "GATEWAY_PROVIDER_V1")?
-            .ok_or(StoreError::Missing)?;
-        let mut b = stored.value;
-        if b.id != id
-            || b.ship != ctx.ship_id()
-            || b.revision != revision
-            || state != "ACTIVE"
-            || !b.enabled
-        {
-            return Err(StoreError::Denied);
-        }
-        b.enabled = false;
-        b.revision = b.revision.checked_add(1).ok_or(StoreError::Limit)?;
-        rows.commit(
-            &snap,
-            vec![(
-                stored.row,
-                stored.version,
-                typed_row(
-                    key,
-                    owner,
-                    "GATEWAY_PROVIDER_V1",
-                    "DISABLED",
-                    b.revision,
-                    &b,
-                )?,
-            )],
-            vec![],
-        )
     }
 }
