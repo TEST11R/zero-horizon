@@ -40,6 +40,34 @@ def backend(request):
     return json.loads(line)
 
 
+def expect_empty_disclosure(page):
+    expect(page.locator("#directory-invite-disclosure")).to_be_hidden()
+    secret = page.locator("#directory-invite-secret")
+    expect(secret).to_have_attribute("type", "password")
+    expect(secret).to_have_attribute("readonly", "")
+    expect(secret).to_have_value("")
+    expect(page.locator("#directory-invite-id")).to_have_text("")
+
+
+def expect_current_master_directory(page):
+    result = page.locator("#directory-results")
+    expect(result.locator("input, select, textarea, form")).to_have_count(0)
+    expect(result).not_to_contain_text("digest")
+    expect(result).not_to_contain_text("secret")
+    form = page.locator("#directory-invite-form")
+    expect(form).to_be_visible()
+    recipient = form.locator("#directory-invite-recipient")
+    expect(recipient).to_be_visible()
+    expect(recipient).to_be_enabled()
+    expect(recipient).to_have_value("")
+    ttl = form.locator("#directory-invite-ttl")
+    expect(ttl).to_be_visible()
+    expect(ttl).to_be_enabled()
+    expect(ttl).to_have_value("300")
+    expect(form.locator("#directory-invite-submit")).to_be_enabled()
+    expect_empty_disclosure(page)
+
+
 def main():
     fixture = json.loads(sys.stdin.readline())
     executable = shutil.which("chromium")
@@ -85,6 +113,9 @@ def main():
 
         context, page = login(MASTER_TOKEN)
         expect(page.locator("#pilot-directory")).to_be_visible()
+        expect(page.locator("#directory-invite-form")).to_be_hidden()
+        expect(page.locator("#directory-invite-submit")).to_be_disabled()
+        expect_empty_disclosure(page)
         page.locator("#directory-refresh").click()
         result = page.locator("#directory-results")
         expect(result).to_contain_text("Active Pilots")
@@ -92,24 +123,38 @@ def main():
         expect(result).to_contain_text(fixture["crew"] + " · Crew · Human")
         expect(result).to_contain_text("Pending Human invitations")
         expect(result).to_contain_text(fixture["recipient"])
-        # No mutation forms or credential data are exposed in read-only lane.
-        expect(page.locator("#pilot-directory input")).to_have_count(0)
-        expect(result).not_to_contain_text("digest")
+        # Readback itself contains no credential inputs or secret material.
+        # The separate Master-only controls are enabled after exact readback;
+        # do not submit a mutation in this read-only backend fixture.
+        expect_current_master_directory(page)
         calls = counts["directory"]
         for tab in ["gateway", "terminal"]:
             page.locator(f'nav#pages button[data-page="{tab}"]').click()
             expect(page.locator("#pilot-directory")).to_be_hidden()
+            expect(page.locator("#directory-invite-form")).to_be_hidden()
+            expect_empty_disclosure(page)
             assert counts["directory"] == calls
         page.locator('nav#pages button[data-page="bridge"]').click()
         expect(page.locator("#pilot-directory")).to_be_visible()
+        expect(page.locator("#directory-invite-form")).to_be_hidden()
+        expect(page.locator("#directory-invite-submit")).to_be_disabled()
+        expect_empty_disclosure(page)
+        assert counts["directory"] == calls
         page.locator("#directory-refresh").click()
         expect(result).to_contain_text(fixture["recipient"])
+        expect_current_master_directory(page)
         page.reload()
         expect(page.locator("#pilot-directory")).to_be_visible()
+        expect(page.locator("#directory-invite-form")).to_be_hidden()
+        expect(page.locator("#directory-invite-submit")).to_be_disabled()
+        expect_empty_disclosure(page)
         context.close()
 
         context, page = login(CREW_TOKEN)
         expect(page.locator("#pilot-directory")).to_be_hidden()
+        expect(page.locator("#directory-invite-form")).to_be_hidden()
+        expect(page.locator("#directory-invite-submit")).to_be_disabled()
+        expect_empty_disclosure(page)
         denied = page.evaluate(
             """async (scope) => (await fetch('/v4/ship/pilots/directory', {
               method:'POST',credentials:'same-origin',
