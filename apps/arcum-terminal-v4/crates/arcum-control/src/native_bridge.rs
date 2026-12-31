@@ -1,3699 +1,1401 @@
-//! Native Bridge read routes. Deliberately separate from the legacy router:
-//! mount only behind qualified account-authentication middleware. Account
-//! identity is an in-process extension, never a header or query parameter.
-use arcum_domain::{
-    common_authority::{Issuer, Target},
-    execution_authority::{Capability, operation_digest},
-    inventory::{InventoryResource, RelationRule, ResourceRelation, ResourceType},
-    ship::{PilotKind, ShipContext, ShipRole},
-    typed_read::{MAX_FILE_CREATE, ReadRequest, ReadTool},
-};
-use arcum_store::{
-    StoreError,
-    commercial::ship::ShipCommercial,
-    ship_authority::{
-        leases::JobSummary,
-        runtime_registry::{Catalog, ShipRuntimeRegistry},
-        workspace::Workspace,
-    },
-};
-use axum::{
-    Extension, Json, Router,
-    extract::{Query, State},
-    http::{HeaderMap, StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::{get, post},
-};
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashSet,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
-use uuid::Uuid;
-
-#[path = "native_bridge_automation.rs"]
-mod automation;
-
-/// Construct only after independent account identity verification. The
-/// legacy tenant bearer must not be converted into this extension.
-#[derive(Clone)]
-pub struct VerifiedAccount {
-    user: Uuid,
-    expires: u64,
-    session_pin: Option<[u8; 32]>,
-    active_ship_id: Option<Uuid>,
-    ships: Arc<[Uuid]>,
+'use strict';
+// Signed observations are historical data after their freshness deadline.
+// This helper does not fetch, poll, or grant any execution permission.
+function observationDeadline(view){
+ const sample=view?.observation,server=view?.server;
+ if(!server||!sample||!Number.isSafeInteger(sample.observed_at)||sample.observed_at<=0||!Number.isSafeInteger(view.visibility_expires))return null;
+ const ends=[sample.observed_at+120,view.visibility_expires];
+ if(server.expires_at!=null){if(!Number.isSafeInteger(server.expires_at))return null;ends.push(server.expires_at);}
+ if(!ends.every(Number.isSafeInteger))return null;
+ return Math.min(...ends);
 }
-impl VerifiedAccount {
-    pub(crate) fn with_session_pin(mut self, pin: [u8; 32]) -> Self {
-        self.session_pin = Some(pin);
-        self
-    }
-    pub(crate) fn with_ships(mut self, active_ship_id: Uuid, ships: Vec<Uuid>) -> Self {
-        self.active_ship_id = Some(active_ship_id);
-        self.ships = ships.into();
-        self
-    }
-    pub(crate) fn user(&self) -> Uuid {
-        self.user
-    }
-    pub(crate) fn expires(&self) -> u64 {
-        self.expires
-    }
-    pub(crate) fn active_ship_id(&self) -> Option<Uuid> {
-        self.active_ship_id
-    }
-    pub(crate) fn ships(&self) -> &[Uuid] {
-        &self.ships
-    }
-    pub fn from_authenticated_account(user: Uuid, expires: u64) -> Option<Self> {
-        if user.is_nil() || expires == 0 {
-            None
-        } else {
-            Some(Self {
-                user,
-                expires,
-                session_pin: None,
-                active_ship_id: None,
-                ships: Arc::from([]),
-            })
-        }
-    }
+function freshObservation(view,now=Date.now()/1000){
+ const end=observationDeadline(view);
+ return end!==null&&Number.isFinite(now)&&view.observation.observed_at<=now+5&&now<end;
 }
-pub struct BridgeCatalog {
-    pub types: HashSet<ResourceType>,
-    pub relations: HashSet<RelationRule>,
-    pub tools: Vec<ReadTool>,
-    pub issuers: Vec<Issuer>,
-}
-struct FileAccess {
-    runtime: arcum_infra::Compatibility<Arc<dyn crate::native_files::FileRuntime>>,
-    origin: String,
-    slots: Arc<tokio::sync::Semaphore>,
+const el=id=>document.getElementById(id);
+const node=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=String(text);if(cls)e.className=cls;return e;};
+let gen=0, invGen=0, workGen=0, shipId=null, inventoryData=null, jobData=[], selected=null, selectedType='all';
+let generatedCommand='';
+let disposeFileManager=null;
+let consoleDispose=null,consoleEpoch=0,consoleAbort=null;
+function clearConsole(){consoleEpoch++;consoleAbort?.abort();consoleAbort=null;consoleDispose?.();consoleDispose=null;const h=el('native-console');if(h){h.hidden=true;h.replaceChildren();}}
+function showConsole(view){
+ const host=el('native-console');if(!host)return;host.hidden=false;
+ const open=node('button','Connect xterm','primary');open.type='button';host.append(open);
+ open.addEventListener('click',async()=>{
+  const seq=++consoleEpoch,controller=new AbortController();consoleAbort=controller;open.disabled=true;host.replaceChildren(node('p','Opening an authorized terminal…','meta'));
+  try{const {connectConsole}=await import('/v4/console-assets/terminal-client.mjs');
+   if(seq!==consoleEpoch||workspaceData!==view||tab!=='terminal')return;
+   const dispose=await connectConsole(host,view,el('grant').value,controller.signal);
+   if(seq!==consoleEpoch||workspaceData!==view||tab!=='terminal'){dispose?.();return;}
+   consoleDispose=dispose;
+  }catch(e){if(seq===consoleEpoch)host.replaceChildren(node('p','Terminal connection failed. Re-select the server to open a new session.','error'));}
+ });
 }
 
-const FILE_OPERATION_SLOTS: usize = 4;
+function clearFileManager(){clearConsole();if(disposeFileManager){disposeFileManager();disposeFileManager=null;}el('file-manager').hidden=true;document.body.classList.remove('file-workspace');}
+let workspaceRequest=null,inventoryRequest=null,refreshRequest=null,jobsRequest=null;
+let observationTimer=null;
+let expiryTimer=null,page='bridge',menu=null,workspaceData=null,tab='overview';
+const uuid=v=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+const date=v=>v==null?'—':new Date(v*1000).toLocaleString();
+const key=r=>r.resource_type.id+' / v'+r.resource_type.version;
+const inventoryModules=new Map([
+ ['server / v1',[
+  {tab:'monitoring',id:'server.monitoring',label:'Monitoring',operations:['HostFacts','ServerMetrics','ServerDescribe']},
+  {tab:'files',id:'server.file-manager',label:'File Manager',operations:['FileRead','FileStat','DirectoryList','FileCreate','DirectoryCreate','FileMove','FileReplace','FileRemove']},
+  {tab:'terminal',id:'server.xterm',label:'Console / xterm',operations:['TerminalOpen']},
+  {tab:'services',id:'server.services',label:'Services',operations:['ServiceStatus']},
+  {tab:'connection',id:'server.connection',label:'Connection & access',operations:[]},
+ ]],
+]);
+const modulesFor=resource=>resource?(inventoryModules.get(key(resource))??[]):[];
+const moduleFor=(resource,tab)=>modulesFor(resource).find(module=>module.tab===tab);
 
-/// Trusted host composition only. Session pins never come from JSON.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AmfUpstreamError {
-    InvalidRequest,
-    Denied,
-    Unavailable,
-    OutcomeUnknown,
+const operationNames={TerminalOpen:'Open terminal',HostFacts:'Host facts',ServerMetrics:'Server metrics',ServerDescribe:'Verify server details',ServiceStatus:'Service status',FileRead:'Read file',FileStat:'File metadata',DirectoryList:'Directory preview',FileCreate:'Create new file',DirectoryCreate:'Create folder',FileMove:'Rename / move file',FileReplace:'Edit small file',FileRemove:'Delete small file'};
+const availability={candidate:'Eligible for fresh admission',no_grant:'No matching operation grant',no_binding:'No connector binding',stale_binding:'Binding stale or inactive',no_enrollment:'No compatible enrolled connector',policy_blocked:'Execution policy blocks this operation',mode_blocked:'Ship operating mode blocks this operation',issuer_unavailable:'Qualified issuer unavailable',allocation_unqualified:'Rental entitlement not qualified'};
+const READ_TIMEOUT_MS=70000;
+const WORKSPACE_SLOW_MS=5000;
+async function get(path,{controller=new AbortController(),timeout=READ_TIMEOUT_MS}={}){
+ const timer=setTimeout(()=>controller.abort(new DOMException('Bridge read timed out','TimeoutError')),timeout);
+ try{
+  const r=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{Accept:'application/json'}});
+  if(!r.ok)throw Error(r.status===401?'Session expired or invalid; sign in again':r.status===403?'Access denied':r.status===409?'Authority changed; refresh':r.status===504?'Bridge read timed out; refresh to retry':r.status===503?'Native authority temporarily unavailable; refresh to retry':'Native service unavailable');
+  const first=await r.json();
+  return await collectPages(path,first,async next=>{
+   const response=await fetch(next,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{Accept:'application/json'}});
+   if(!response.ok)throw Error('Unable to load the next page ('+response.status+')');
+   return await response.json();
+  });
+ }finally{clearTimeout(timer);}
+}
+async function collectPages(path,first,load){
+ if(!first||first.has_more!==true||!Array.isArray(first.paginated_fields))return first;
+ const fields=first.paginated_fields;
+ let current=first;
+ const seen=new Set();
+ while(current.has_more===true){
+  const cursor=current.next_cursor;
+  if(typeof cursor!=='string'||seen.has(cursor))throw Error('Invalid pagination cursor');
+  seen.add(cursor);
+  const url=new URL(path,location.origin);
+  url.searchParams.delete('after');
+  url.searchParams.set('cursor',cursor);
+  url.searchParams.set('limit','256');
+  current=await load(url.pathname+url.search);
+  if(first.ship&&current.ship&&first.ship!==current.ship)throw Error('Ship changed; refresh to retry');
+  for(const field of fields){
+   if(Array.isArray(first[field])&&Array.isArray(current[field]))first[field].push(...current[field]);
+  }
+ }
+ first.has_more=false;first.next_cursor=null;
+ return first;
+}
+function field(target,label,value){el(target).append(node('dt',label),node('dd',value));}
+function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
+function clearInventory(){if(inventoryRequest){inventoryRequest.abort();inventoryRequest=null;}inventoryData=null;selectedType='all';el('resources').replaceChildren();el('relations').replaceChildren();el('types').replaceChildren();el('boxes').replaceChildren();el('server-total').textContent='—';clearWork();}
+function clear(){resetBulkEnrollment(true);el('phase8-enroll-open').hidden=true;resetBindings.pilot=null;resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
+function status(text,error=false){el('status').textContent=text;el('status').className=error?'error':'';}
+function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
+function isServer(r){return r.resource_type.id==='server';}
+function closeMenu(){if(menu){menu.remove();menu=null;}}
+function navigate(p){resetBulkEnrollment(true);resetBindings();closeMenu();page=p;el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],gateway:['Gateway','Connectors, encrypted Vault credentials, MCP / API Gateway, and per-Pilot grants.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace for servers, subscription plans, and commercial acquisition records.'],radio:['Radio','Timeline broadcasts, Ship chats, Pilot inbox, and content-addressed Cloud Blobs.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();updateBulkEnrollment();}
+function renderTypes(){el('server-total').textContent=inventoryData?inventoryData.resources.filter(isServer).length:'—';el('types').replaceChildren();el('boxes').replaceChildren();if(!inventoryData)return;const counts=new Map();for(const r of inventoryData.resources)counts.set(key(r),(counts.get(key(r))||0)+1);for(const [t,count] of [['all',inventoryData.resources.length],...counts.entries()]){const name=t==='all'?'All resources':t;const select=()=>{selectedType=t;renderTypes();renderResources();};const b=node('button',name+' · '+count,t===selectedType?'selected':'');b.type='button';b.setAttribute('aria-pressed',String(t===selectedType));b.addEventListener('click',select);el('types').append(b);if(t!=='all'){const box=node('button',undefined,'box-type'+(t===selectedType?' selected':''));box.append(node('span','▧','cube'),node('strong',t.split(' / ')[0]),node('span',count+' resources','meta'));box.addEventListener('click',select);el('boxes').append(box);}}}
+function quickActions(r,wrap){closeMenu();const m=node('div',undefined,'quick-menu');menu=m;m.append(node('strong',r.name),node('p',key(r),'meta'),node('h3','WORKSPACE'));const open=node('button','↗ Open workspace');open.addEventListener('click',()=>{closeMenu();workspace(r);});m.append(open);for(const {tab:t,label,id} of modulesFor(r)){const b=node('button',label);b.dataset.inventoryModule=id;b.addEventListener('click',()=>{closeMenu();workspace(r,t);el('workspace-title').scrollIntoView({block:'nearest'});});m.append(b);}const copy=node('button','▧ Copy resource name');copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(r.name);copy.textContent='Copied';}catch(e){copy.textContent='Clipboard unavailable';}});m.append(copy);if(isServer(r)&&!el('enroll-open').hidden){const renew=node('button','Renew access token');renew.addEventListener('click',()=>{closeMenu();el('enroll-open').click();el('enroll-target').value=r.id;});m.append(renew);}wrap.append(m);}
+function renderResources(){closeMenu();el('resources').replaceChildren();if(!inventoryData)return;const q=el('search').value.trim().toLowerCase();const rows=inventoryData.resources.filter(r=>(page!=='servers'||isServer(r))&&(selectedType==='all'||key(r)===selectedType)&&(!q||(r.name+' '+key(r)).toLowerCase().includes(q)));for(const r of rows){const wrap=node('div',undefined,'resource-wrap'+(selected===r.id?' selected':''));const card=node('button',undefined,'resource');card.type='button';card.setAttribute('aria-pressed',String(selected===r.id));card.append(node('span','▥','cube'),node('strong',r.name),node('div',key(r),'meta'),node('div','Revision '+r.revision,'meta'));card.addEventListener('click',()=>workspace(r));const quick=node('button','…','quick');quick.setAttribute('aria-label','Quick options for '+r.name);quick.addEventListener('click',e=>{e.stopPropagation();quickActions(r,wrap);});wrap.append(card,quick);el('resources').append(wrap);}if(!rows.length)el('resources').append(node('p','No matching visible resources.'));}
+function renderResourceJobs(){el('resource-jobs-refresh').hidden=!selected;el('resource-jobs').replaceChildren();el('server-jobs').textContent=inventoryData?jobData.filter(j=>['DispatchClaimed','CancelRequested','Admitted'].includes(j.phase)&&inventoryData.resources.some(r=>isServer(r)&&r.id===j.resource)).length:'—';if(!selected)return;const rows=jobData.filter(j=>j.resource===selected);for(const j of rows.slice(0,10))el('resource-jobs').append(node('li',j.capability+' · '+j.phase+' · '+date(j.admitted_at)));if(!rows.length)el('resource-jobs').append(node('li','No recorded own operations for this resource.','meta'));}
+async function workspace(r,requestedTab='overview'){clearWork();selected=r.id;const seq=++workGen,ship=shipId,grant=el('grant').value;renderResources();el('workspace-title').textContent=r.name;el('workspace-state').textContent='Resolving registered operations…';renderResourceJobs();
+ const controller=new AbortController();workspaceRequest=controller;
+ const supported=modulesFor(r).length>0;el('server-tabs').hidden=!supported;setTab(moduleFor(r,requestedTab)?requestedTab:'overview');
+ const slow=setTimeout(()=>{if(seq===workGen)el('workspace-state').textContent='Server details are taking longer than expected. You can select another server.';},WORKSPACE_SLOW_MS);
+ try{const v=await get('/v4/ship/workspace?grant='+encodeURIComponent(grant)+'&resource='+encodeURIComponent(r.id),{controller});if(seq!==workGen||ship!==shipId)return;
+ if(v.resource.ship_id!==ship||v.resource.id!==r.id||v.resource.revision!==r.revision||key(v.resource)!==key(r))throw Error('Inventory changed; refresh');
+ field('resource-detail','Type',key(v.resource));field('resource-detail','Origin',v.origin);field('resource-detail','Mode',v.mode);el('ship-mode').textContent=v.mode.toUpperCase();field('resource-detail','Resource ID',v.resource.id);
+ el('workspace-state').textContent=freshObservation(v)?'Signed device observation received':v.observation?'Signed device sample expired or unavailable':v.server?.enrollment==='enrolled'?'Enrolled · waiting for device observation':v.tools.length?'Registered operations · discovery only':'No active device observation or operation adapter.';
+ if(v.server){field('resource-detail','Access expires',v.server.expires_at?date(v.server.expires_at):'Legacy enrollment');field('resource-detail','Capabilities',(v.server.capabilities||[]).join(', ')||'None');const d=v.server.details;field('resource-detail','Enrollment',v.server.enrollment.replaceAll('_',' '));field('resource-detail','Connector binding',v.server.binding.replaceAll('_',' '));field('resource-detail','Generation',v.server.generation??'Not enrolled');field('resource-detail','Last verified sample',v.observation?date(v.observation.observed_at):'Not observed');if(d){field('resource-detail','Kernel',d.os_name+' '+d.os_version);field('resource-detail','Architecture',d.architecture);field('resource-detail','Logical CPUs',d.cpu_count);field('resource-detail','RAM bytes',d.ram_bytes);field('resource-detail','Details recorded',date(d.observed_at));field('resource-detail','Evidence',d.current_generation?'Current enrolled generation':'Historical; needs re-verification');}else{field('resource-detail','Verified server details','Not recorded');}}
+ const related=inventoryData.relations.filter(e=>e.source===r.id||e.target===r.id);for(const e of related){const other=inventoryData.resources.find(x=>x.id===(e.source===r.id?e.target:e.source));if(!other)continue;const b=node('button',(e.source===r.id?'→ ':'← ')+e.kind+' · '+other.name);b.addEventListener('click',()=>{if(page==='servers'&&!isServer(other))navigate('inventory');workspace(other);});el('server-related').append(b);}if(!el('server-related').children.length)el('server-related').append(node('p','No visible related resources.','meta'));
+ workspaceData=v;el('server-tabs').hidden=modulesFor(v.resource).length===0;setTab(moduleFor(v.resource,tab)?tab:'overview');
+ const expiry=Math.min(v.visibility_expires,v.server?.expires_at??Infinity,...v.tools.filter(t=>t.valid_until).map(t=>t.valid_until));expiryTimer=setTimeout(()=>{if(seq===workGen){clearWork();renderResources();el('workspace-state').textContent='Authority view expired. Select the resource again.';}},Math.max(0,Math.min(2147483647,expiry*1000-Date.now())));
+ }catch(e){if(seq!==workGen)return;el('resource-detail').replaceChildren();el('tools').replaceChildren();el('workspace-state').textContent=e.message;
+ if(e.name!=='AbortError'&&!e.message.startsWith('Session expired')&&e.message!=='Access denied'&&e.message!=='Authority changed; refresh'&&e.message!=='Inventory changed; refresh'){
+  const retry=node('button','Retry server details');retry.type='button';retry.addEventListener('click',()=>workspace(r,tab));el('workspace-state').append(' ',retry);
+ }
+ }finally{clearTimeout(slow);if(workspaceRequest===controller)workspaceRequest=null;}}
+function renderTools(t){el('tools').replaceChildren();if(!workspaceData)return;const operations=moduleFor(workspaceData.resource,t)?.operations??[];const rows=workspaceData.tools.filter(x=>t==='overview'||operations.includes(x.operation));for(const x of rows){const card=node('article',undefined,'tool');card.append(node('strong',operationNames[x.operation]||x.operation),node('div',x.capability+' · tool v'+x.version,'meta'),node('div',availability[x.availability]||'Unavailable',x.availability==='candidate'?'candidate':'warning'),node('div',x.grants.length+' matching grants','meta'));if(x.valid_until)card.append(node('div','Discovery expires '+date(x.valid_until),'meta'));el('tools').append(card);}}
+function renderObservation(t){
+ clearTimeout(observationTimer);observationTimer=null;
+ const view=workspaceData,p=el('observation'),fresh=freshObservation(view);
+ if(view?.observation&&!fresh&&el('workspace-state').textContent==='Signed device observation received')el('workspace-state').textContent='Signed device sample expired or unavailable';
+ if(fresh){
+  const delay=Math.max(1,Math.ceil(observationDeadline(view)*1000-Date.now()));
+  observationTimer=setTimeout(()=>{if(workspaceData===view)renderObservation(tab);},delay);
+ }
+ p.replaceChildren();p.hidden=!view?.server||!['overview','monitoring','connection'].includes(t);if(p.hidden)return;
+ const o=view.observation,refresh=node('button','Refresh observation');refresh.type='button';refresh.addEventListener('click',()=>{if(workspaceData===view)workspace(view.resource,t);});p.append(node('h3','Device monitoring'),refresh);if(!fresh){p.append(node('p','No fresh signed sample. Enrollment is not a live signal.','meta'));return;}p.append(node('p','Signed sample · '+date(o.observed_at),'candidate'));const m=o.metrics,grid=node('div',undefined,'metric-grid');const metric=(label,value)=>{const c=node('div',undefined,'metric-tile');c.append(node('span',label,'meta'),node('strong',value));grid.append(c);};const gib=n=>(n/1073741824).toFixed(2)+' GiB';metric('CPU utilization',o.cpu_percent==null?'Collecting interval':o.cpu_percent.toFixed(1)+'%');metric('Logical CPUs',m.logical_cpu_count);metric('Memory used',gib(m.memory_total_bytes-m.memory_available_bytes)+' / '+gib(m.memory_total_bytes));metric('Memory usage',(100*(1-m.memory_available_bytes/m.memory_total_bytes)).toFixed(1)+'%');metric('Load averages',m.load_milli.map(x=>(x/1000).toFixed(2)).join(' / '));metric('Uptime',Math.floor(m.uptime_seconds/86400)+'d '+Math.floor(m.uptime_seconds%86400/3600)+'h');p.append(grid,node('p',o.kernel+' · '+o.architecture,'meta'));}
+function setTab(t){if(workspaceData&&t!=='overview'&&!moduleFor(workspaceData.resource,t))t='overview';clearFileManager();tab=t;const module=moduleFor(workspaceData?.resource,t),note=el('workspace-tab-note');if(module)note.dataset.inventoryModule=module.id;else delete note.dataset.inventoryModule;for(const b of el('server-tabs').querySelectorAll('button')){b.classList.toggle('selected',b.dataset.tab===t);b.setAttribute('aria-pressed',String(b.dataset.tab===t));}el('resource-detail').hidden=!['overview','connection'].includes(t);el('tools').hidden=!['files','services','terminal','overview'].includes(t);renderTools(t);el('server-related').parentElement.hidden=t!=='overview';const notes={overview:'',monitoring:'Live device-signed Linux samples. CPU utilization is calculated from consecutive samples.',terminal:workspaceData?.terminal_ready?'Connect using the current terminal operation grant.':'Console is unavailable: no current qualified terminal runtime and operation grant.',files:workspaceData?.file_manager?'Directory listing, read, create, move, edit and delete require separate operation grants.':'File Manager is unavailable: the native file runtime is not ready or no file operation grant is eligible.',services:'Exact systemd service status is read-only. Start, stop and restart require separate qualified management authority.',logs:'No qualified log stream is connected. See recorded operation history below.',connection:'Enrollment and signed observations are independent of command execution bindings.'};el('workspace-tab-note').textContent=!workspaceData&&t!=='overview'?'Checking or awaiting current server access. No operations are enabled.':notes[t]||'';if(workspaceData&&['files','terminal','services'].includes(t)){const blocked=[];if(workspaceData.mode!=='ready')blocked.push('Ship mode: '+workspaceData.mode);if(workspaceData.server?.binding!=='bound')blocked.push('Connector: '+(workspaceData.server?.binding||'unknown').replaceAll('_',' '));if(!freshObservation(workspaceData))blocked.push('No fresh signed device observation');if(blocked.length)el('workspace-tab-note').append(node('p',blocked.join(' · '),'warning'));}renderObservation(t);if(module?.id==='server.xterm'&&workspaceData?.terminal_ready)showConsole(workspaceData);if(module?.id==='server.file-manager'&&workspaceData.file_manager){el('workspace-tab-note').textContent='';const host=el('file-manager');host.hidden=false;document.body.classList.add('file-workspace');const destinations=(inventoryData?.resources??[]).filter(r=>r.id!==workspaceData.resource.id&&modulesFor(r).some(m=>m.id==='server.file-manager'));disposeFileManager=ArcumFiles.mount(host,workspaceData,el('grant').value,()=>workspace(workspaceData.resource,'files'),destinations);}}
+el('server-tabs').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>setTab(b.dataset.tab)));
+async function inventory(){const seq=++invGen,ship=shipId,grant=el('grant').value;clearInventory();if(!ship||!uuid(grant)){el('inventory-state').textContent='No current InventoryRead grant.';return;}el('inventory-state').textContent='Loading authorized resources…';const controller=new AbortController();inventoryRequest=controller;
+ try{const v=await get('/v4/ship/inventory?grant='+encodeURIComponent(grant),{controller});if(seq!==invGen||ship!==shipId)return;if(v.ship!==ship)throw Error('Ship changed; refresh');inventoryData=v;renderTypes();renderResources();const names=new Map(v.resources.map(r=>[r.id,r.name]));for(const r of v.relations)if(names.has(r.source)&&names.has(r.target))el('relations').append(node('li',names.get(r.source)+' → '+r.kind+' → '+names.get(r.target)));if(!v.relations.length)el('relations').append(node('li','No visible relationships','meta'));el('inventory-state').textContent=v.resources.length+' visible resources · fence '+v.fence;renderResourceJobs();
+ }catch(e){if(seq!==invGen)return;clearInventory();el('inventory-state').textContent=e.message;}finally{if(inventoryRequest===controller)inventoryRequest=null;}}
+function showJobs(v){jobData=v.jobs;el('jobs').replaceChildren();for(const j of jobData){const tr=node('tr');for(const [i,t] of [j.id,j.resource,j.capability,j.phase,date(j.admitted_at),date(j.ended_at)].entries())tr.append(node('td',t,i===3&&['DispatchClaimed','CancelRequested'].includes(j.phase)?'warning':''));el('jobs').append(tr);}el('jobs-state').textContent=jobData.length?jobData.length+' own operations':'No own operations recorded.';renderResourceJobs();}
+async function refreshJobs(announce=false){
+ const ship=shipId,seq=gen;
+ if(!ship)return;
+ jobsRequest?.abort();
+ const controller=new AbortController();
+ jobsRequest=controller;
+ const current=()=>jobsRequest===controller&&seq===gen&&ship===shipId;
+ const button=el('resource-jobs-refresh'),status=el('resource-jobs-state');
+ button.disabled=true;
+ if(announce)status.textContent='Loading operation history…';
+ try{
+  const result=await get('/v4/ship/jobs',{controller});
+  if(!current())return;
+  if(result.ship!==ship)throw Error('Ship changed; refresh');
+  showJobs(result);
+  if(announce&&selected)status.textContent='Operation history updated.';
+ }catch(error){
+  if(current()){
+   el('jobs-state').textContent=error.message;
+   if(announce&&selected)status.textContent=error.message;
+  }
+ }finally{
+  if(jobsRequest===controller){
+   jobsRequest=null;
+   button.disabled=false;
+  }
+ }
+}
+function showOrders(v){el('orders').replaceChildren();for(const o of v.orders){const tr=node('tr');const currency=String.fromCharCode(...o.currency);for(const t of [o.id,o.term,o.amount_minor+' '+currency,date(o.starts),date(o.ends),o.state,o.budget_held?'Held':'Not held'])tr.append(node('td',t));el('orders').append(tr);}el('orders-state').textContent=v.orders.length?v.orders.length+' own acquisitions':'No own acquisitions recorded.';}
+async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;resetBindings.pilot=s.pilot_id;el('enroll-open').hidden=s.role!=='Master';updateBulkEnrollment();el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
+ if(!Array.isArray(s.grants)||!Number.isSafeInteger(s.fence)||s.fence<=0)throw Error('Invalid Ship authority view');const available=s.grants.filter(x=>x.capability==='InventoryRead'&&uuid(x.id));for(const a of available){const o=node('option',grantTitle(a));o.value=a.id;el('grant').append(o);}el('grant').disabled=!available.length;status('Ship loaded');await inventory();if(seq!==gen)return;
+ await refreshJobs();
+ if(seq!==gen)return;try{const ent=await get('/v4/ship/entitlements',{controller});if(seq!==gen)return;if(ent.ship_id===shipId){const tierNames={base_local:'Base / Local',standard_10g:'Standard (10 GB)',level3_pro_50g:'Level 3 Pro (50 GB)'};const execNames={local_direct:'Local / Direct (IP 1 -> IP 2)',level3_backend_executor:'Level 3 Backend Server Executors'};const fmtB=b=>b>=1073741824?(b/1073741824).toFixed(b%1073741824?1:0)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?(b/1024).toFixed(1)+' KB':b+' B';field('ship','Plan',tierNames[ent.plan_tier]||ent.plan_tier);field('ship','Cloud storage',fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes));field('ship','Inventory',ent.inventory_used+' / '+ent.inventory_limit);field('ship','Executor tier',execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed);if(el('term-plan'))el('term-plan').textContent=tierNames[ent.plan_tier]||ent.plan_tier;if(el('term-storage'))el('term-storage').textContent=fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes);if(el('term-inventory'))el('term-inventory').textContent=ent.inventory_used+' / '+ent.inventory_limit;if(el('term-executor'))el('term-executor').textContent=execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed;}}catch(_){}
+ if(seq!==gen)return;try{await refreshConnectors(controller);}catch(_){}
+ if(seq!==gen)return;try{await refreshMcp(controller);}catch(_){}
+ if(seq!==gen)return;try{await refreshRadio(controller);}catch(_){}
+ if(seq!==gen)return;window.dispatchEvent(new Event('arcum-ship-refreshed'));
+ if(seq!==gen)return;try{const o=await get('/v4/terminal/orders',{controller});if(seq!==gen)return;if(o.ship!==shipId)throw Error('Ship changed; refresh');showOrders(o);}catch(e){if(seq===gen)el('orders-state').textContent='Commercial scope unavailable: '+e.message;}
+ }catch(e){if(seq===gen){clear();status(e.message,true);}}finally{if(refreshRequest===controller)refreshRequest=null;if(seq===gen)el('reload').disabled=false;}}
+document.addEventListener('visibilitychange',()=>{if(workspaceData)renderObservation(tab);});
+document.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.page)));document.addEventListener('click',e=>{if(menu&&!menu.contains(e.target))closeMenu();});document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu();});el('board-toggle').addEventListener('click',()=>el('resources').classList.toggle('list-mode'));navigate('bridge');el('reload').addEventListener('click',refresh);el('resource-jobs-refresh').addEventListener('click',()=>refreshJobs(true));el('grant').addEventListener('change',inventory);el('search').addEventListener('input',renderResources);refresh();
+
+function clearEnrollment(){generatedCommand='';el('enroll-command').textContent='';el('enroll-command').hidden=true;el('enroll-copy').hidden=true;el('enroll-result').textContent='';}
+el('enroll-open').addEventListener('click',()=>{clearEnrollment();const t=el('enroll-target');t.replaceChildren();const fresh=node('option','New server · automatic registration');fresh.value='';t.append(fresh);for(const r of inventoryData?.resources.filter(isServer)||[]){const o=node('option','Renew / replace '+r.name);o.value=r.id;t.append(o);}const d=new Date(Date.now()+86400000);d.setMinutes(d.getMinutes()-d.getTimezoneOffset());el('enroll-expiry').value=d.toISOString().slice(0,16);el('enroll-panel').hidden=false;el('enroll-panel').scrollIntoView({block:'start'});});
+el('enroll-close').addEventListener('click',()=>{clearEnrollment();el('enroll-panel').hidden=true;});
+el('enroll-copy').addEventListener('click',async()=>{if(!generatedCommand)return;try{await navigator.clipboard.writeText(generatedCommand);el('enroll-result').textContent='Copied. Keep the token private.';}catch{el('enroll-result').textContent='Select and copy the command manually.';}});
+el('enroll-form').addEventListener('submit',async e=>{e.preventDefault();clearEnrollment();const read=el('enroll-read').checked,write=el('enroll-write').checked,expires_at=Math.floor(new Date(el('enroll-expiry').value).getTime()/1000);if(!read&&!write||!Number.isFinite(expires_at)||expires_at<=Date.now()/1000){el('enroll-result').textContent='Select permissions and a future expiry.';return;}const b=e.target.querySelector('button[type=submit]');b.disabled=true;try{const r=await fetch('/v4/ship/install-token',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({resource:el('enroll-target').value||null,read,write,expires_at})});if(!r.ok)throw Error('Token creation failed ('+r.status+').');const j=await r.json();if(!/^[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(j.token))throw Error('Invalid token response.');generatedCommand='curl -fsSL https://raw.githubusercontent.com/TEST11R/arc-installers/main/arcum-terminal-v4/enrollment-v3/pull.sh | sh -s -- '+location.origin+' '+j.token;el('enroll-command').textContent=generatedCommand;el('enroll-command').hidden=false;el('enroll-copy').hidden=false;el('enroll-result').textContent='One-time installer token. Device access ends '+date(j.expires_at)+'.';}catch(err){el('enroll-result').textContent=err.message;}finally{b.disabled=false;}});
+
+let connectorTemplates=[];
+let selectedConnectorId=null;
+async function refreshConnectors(controller){
+ try{
+  if(!connectorTemplates.length){
+   const t=await get('/v4/ship/connector-templates',{controller});
+   connectorTemplates=Array.isArray(t.templates)?t.templates:[];
+   renderConnectorTemplates();
+  }
+  const c=await get('/v4/ship/connectors',{controller});
+  renderConnectors(c);
+ }catch(e){
+  el('connectors-state').textContent='Connectors unavailable: '+e.message;
+ }
+}
+function renderConnectorTemplates(){
+ const box=el('connector-templates');
+ const sel=el('conn-template');
+ if(!box||!sel)return;
+ box.replaceChildren();
+ sel.replaceChildren();
+ const customOpt=node('option','Custom connector');customOpt.value='';sel.append(customOpt);
+ for(const t of connectorTemplates){
+  const opt=node('option',t.display_name+' ('+t.template_id+')');
+  opt.value=t.template_id;
+  sel.append(opt);
+  const b=node('button',t.display_name);
+  b.type='button';
+  b.className='connector-tpl-btn';
+  b.title=t.description;
+  b.addEventListener('click',()=>applyConnectorTemplate(t));
+  box.append(b);
+ }
+}
+function applyConnectorTemplate(t){
+ el('conn-template').value=t.template_id;
+ const curName=(el('conn-name').value||'').trim();if(!curName||connectorTemplates.some(x=>x.display_name===curName))el('conn-name').value=t.display_name;
+ el('conn-provider').value=t.provider;
+ el('conn-transport').value=t.transport;
+ el('conn-endpoint').value=t.endpoint_placeholder;
+ if(t.required_secret_kind)el('conn-secret-kind').value=t.required_secret_kind;
+ el('connector-form-state').textContent='Template selected: '+t.display_name;
+}
+el('conn-template')?.addEventListener('change',()=>{
+ const t=connectorTemplates.find(x=>x.template_id===el('conn-template').value);
+ if(t)applyConnectorTemplate(t);
+});
+function renderConnectors(v){
+ const body=el('connectors-list');
+ if(!body)return;
+ body.replaceChildren();
+ const items=Array.isArray(v.connectors)?v.connectors:[];
+ syncGrantConnectors(items);
+ for(const c of items){
+  const tr=node('tr');
+  const vaultText=c.secret?(c.secret.masked_hint+' ('+c.secret.fingerprint+')'):'None';
+  for(const text of [c.name,c.provider,c.transport,c.endpoint_url,vaultText,String(c.tool_count||0)]){
+   tr.append(node('td',text));
+  }
+  const tdAct=node('td');
+  const btn=node('button','Tools / Models');
+  btn.type='button';
+  btn.addEventListener('click',()=>openConnectorTools(c));
+  tdAct.append(btn);
+  tr.append(tdAct);
+  body.append(tr);
+ }
+ el('connectors-state').textContent=items.length?(items.length+' connector(s) registered · Vault '+(v.vault_ready?'active':'unavailable')):'No connectors registered yet. Pick a template above or add a custom MCP/AI/API connector. · Vault '+(v.vault_ready?'active':'unavailable');
+}
+async function openConnectorTools(c){
+ selectedConnectorId=c.id;
+ el('connector-tools-heading').textContent='Dynamic Tools & Models · '+c.name;
+ el('connector-tools-panel').hidden=false;
+ await loadConnectorTools(c.id);
+}
+async function loadConnectorTools(id){
+ const ul=el('connector-tools-list');
+ ul.replaceChildren();
+ try{
+  const res=await get('/v4/ship/connectors/'+encodeURIComponent(id)+'/tools');
+  const list=Array.isArray(res.tools)?res.tools:[];
+  if(!list.length){ul.append(node('li','No dynamic tools or models registered on this connector yet.'));return;}
+  for(const t of list){
+   ul.append(node('li',t.name+' ['+t.kind+']'+(t.description?' — '+t.description:'')));
+  }
+ }catch(e){
+  ul.append(node('li','Failed to load tools: '+e.message));
+ }
+}
+el('connector-tools-close')?.addEventListener('click',()=>{selectedConnectorId=null;el('connector-tools-panel').hidden=true;});
+el('connector-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('connector-form-state');
+ st.textContent='Saving connector…';
+ try{
+  const body={
+   name:el('conn-name').value.trim(),
+   template_id:el('conn-template').value||null,
+   provider:el('conn-provider').value.trim(),
+   transport:el('conn-transport').value,
+   endpoint_url:el('conn-endpoint').value.trim(),
+   secret_value:el('conn-secret').value||null,
+   secret_kind:el('conn-secret-kind').value||null,
+  };
+  const r=await fetch('/v4/ship/connectors',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('conn-name').value='';el('conn-secret').value='';
+  st.textContent='Connector saved'+(j.secret?' (secret vaulted as '+j.secret.masked_hint+')':'')+'.';
+  await refresh();
+ }catch(err){
+  st.textContent=err.message;
+ }
+});
+el('connector-tool-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ if(!selectedConnectorId)return;
+ const st=el('dtool-form-state');
+ st.textContent='Registering…';
+ try{
+  const schema=JSON.parse(el('dtool-schema').value||'{}');
+  const body={
+   name:el('dtool-name').value.trim(),
+   kind:el('dtool-kind').value,
+   description:el('dtool-desc').value.trim(),
+   input_schema:schema,
+  };
+  const r=await fetch('/v4/ship/connectors/'+encodeURIComponent(selectedConnectorId)+'/tools',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok)throw Error('Register failed ('+r.status+')');
+  el('dtool-name').value='';el('dtool-desc').value='';
+  st.textContent='Registered.';
+  await loadConnectorTools(selectedConnectorId);
+  await refreshConnectors();
+ }catch(err){
+  st.textContent=err.message;
+ }
+});
+
+
+let lastConnectorsList=[];
+async function refreshMcp(controller){
+ const urlEl=el('mcp-endpoint-url');
+ if(urlEl)urlEl.textContent=location.origin+'/v4/mcp';
+ try{
+  const info=await get('/v4/mcp',{controller});
+  el('mcp-status').textContent='Protocol '+info.protocolVersion+' · '+info.connector_count+' connector(s) · '+info.tool_count+' tool(s) ready';
+  if(el('cgrant-pilot')&&!el('cgrant-pilot').value&&info.pilot_id)el('cgrant-pilot').placeholder=info.pilot_id;
+ }catch(e){
+  if(el('mcp-status'))el('mcp-status').textContent='Gateway unavailable: '+e.message;
+ }
+ try{
+  const g=await get('/v4/ship/connector-grants',{controller});
+  renderConnectorGrants(g);
+ }catch(e){
+  if(el('cgrants-state'))el('cgrants-state').textContent='Grants unavailable: '+e.message;
+ }
+ await refreshMcpLogs(controller);
+}
+function syncGrantConnectors(items){
+ lastConnectorsList=items;
+ const sel=el('cgrant-connector');
+ if(!sel)return;
+ const prev=sel.value;
+ sel.replaceChildren();
+ const blank=node('option','Select connector…');blank.value='';sel.append(blank);
+ for(const c of items){
+  const o=node('option',c.name+' ('+c.provider+')');
+  o.value=c.id;
+  sel.append(o);
+ }
+ if(prev)sel.value=prev;
+}
+function renderConnectorGrants(v){
+ const body=el('cgrants-list');
+ if(!body)return;
+ body.replaceChildren();
+ const grants=Array.isArray(v.grants)?v.grants:[];
+ const connNames=new Map(lastConnectorsList.map(c=>[c.id,c.name]));
+ for(const g of grants){
+  const tr=node('tr');
+  const cname=connNames.get(g.connector_id)||g.connector_id;
+  const tools=(g.allowed_tools&&g.allowed_tools.length)?g.allowed_tools.join(', '):'All tools';
+  const rate=g.rate_limit_per_min?String(g.rate_limit_per_min):'Unlimited';
+  const toks=g.token_limit_monthly?String(g.token_limit_monthly):'Unlimited';
+  const spend=g.spend_limit_cents_monthly?('$'+(g.spend_limit_cents_monthly/100).toFixed(2)):'Unlimited';
+  const st=g.active?'Active':'Revoked';
+  for(const text of [g.pilot_id,cname,tools,rate,toks,spend,st])tr.append(node('td',text));
+  body.append(tr);
+ }
+ el('cgrants-state').textContent=grants.length?(grants.length+' Pilot connector grant(s) active/stored'):'No per-Pilot connector grants issued yet. Masters can call enabled Ship connectors directly; Crew / AI Pilots require an active grant.';
+}
+async function refreshMcpLogs(controller){
+ const body=el('mcp-logs-list');
+ if(!body)return;
+ try{
+  const res=await get('/v4/ship/mcp/logs',{controller});
+  const logs=Array.isArray(res.logs)?res.logs:[];
+  body.replaceChildren();
+  for(const l of logs){
+   const tr=node('tr');
+   const spend=l.spend_cents?('$'+(l.spend_cents/100).toFixed(2)):'$0.00';
+   for(const text of [date(l.created_at),l.pilot_id,l.pilot_kind,l.tool_name,l.status,String(l.request_count),String(l.tokens_used),spend,l.latency_ms+' ms']){
+    tr.append(node('td',text));
+   }
+   body.append(tr);
+  }
+  el('mcp-logs-state').textContent=logs.length?(logs.length+' recent invocation(s)'):'No MCP invocations recorded yet.';
+ }catch(e){
+  el('mcp-logs-state').textContent='Logs unavailable: '+e.message;
+ }
+}
+// A separate upstream observation through the existing authenticated MCP
+// endpoint. Never fall through to local connector discovery or imply grants.
+// The initial Ship refresh calls clear() before this section runs, so state
+// is initialized on demand in the hoisted function, not a later const.
+function platformAmfState(){return refreshPlatformAmf.state??={epoch:0,expiry:null,timer:null};}
+function resetPlatformAmf(message){
+ const state=platformAmfState(),out=el('amf-catalogue-output'),button=el('amf-catalogue-refresh');
+ ++state.epoch;clearTimeout(state.timer);state.timer=null;state.expiry=null;
+ if(out)out.textContent=message;
+ if(button)button.disabled=false;
+}
+function checkPlatformAmfExpiry(){
+ const state=platformAmfState();
+ clearTimeout(state.timer);state.timer=null;
+ if(!state.expiry)return;
+ // Use both wall and monotonic time so a backwards wall-clock change
+ // cannot extend the visible lifetime. A resumed page rechecks both.
+ const remaining=Math.min(state.expiry.wall-Date.now(),state.expiry.monotonic-performance.now());
+ if(!Number.isFinite(remaining)||remaining<=0){
+  resetPlatformAmf('Platform catalogue expired. Refresh to read again. No local fallback.');
+  return;
+ }
+ const epoch=state.epoch;
+ state.timer=setTimeout(()=>{if(platformAmfState().epoch===epoch)checkPlatformAmfExpiry();},Math.min(2147483647,Math.max(1,Math.ceil(remaining))));
+}
+async function refreshPlatformAmf(){
+ const out=el('amf-catalogue-output'),button=el('amf-catalogue-refresh');
+ if(!out||!button)return;
+ resetPlatformAmf('Reading current signed platform catalogue…');
+ const state=platformAmfState(),epoch=state.epoch;
+ button.disabled=true;
+ try{
+  const response=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({jsonrpc:'2.0',id:'platform-catalogue',method:'amf/status',params:{}})});
+  if(!response.ok)throw Error('Platform catalogue unavailable or denied');
+  const reply=await response.json(),v=reply?.result;
+  if(state.epoch!==epoch)return;
+  if(reply?.id!=='platform-catalogue'||reply?.jsonrpc!=='2.0'||reply?.error!==undefined||!v||
+   !Number.isSafeInteger(v.revision)||v.revision<1||typeof v.digest!=='string'||!/^[a-f0-9]{64}$/.test(v.digest)||
+   !Number.isSafeInteger(v.expires)||v.expires<=Math.floor(Date.now()/1000)||v.guard!=='required_per_call'||
+   typeof v.anp_ready!=='boolean'||!Array.isArray(v.services)||v.services.length>128)throw Error('No current verified platform catalogue');
+  const lines=['Catalogue revision '+v.revision,'Digest: '+v.digest,
+   'Valid until: '+new Date(v.expires*1000).toISOString(),'AMF Guard: required per call · discovery grants no access',
+   'ANP: '+(v.anp_ready?'runtime reports ready':'not qualified / transport closed')];
+  for(const provider of v.services){
+   if(!provider||typeof provider.service!=='string'||provider.service.length>256||typeof provider.provider!=='string'||provider.provider.length>256||
+    !Array.isArray(provider.operations)||provider.operations.length>128||provider.operations.some(op=>typeof op!=='string'||op.length>256))
+    throw Error('Malformed platform catalogue');
+   lines.push(provider.service+' → '+provider.provider+' ['+provider.operations.join(', ')+']');
+  }
+  if(!v.services.length)lines.push('No platform services returned.');
+  const expiry=v.expires*1000,remaining=expiry-Date.now();
+  if(!Number.isFinite(remaining)||remaining<=0)throw Error('Platform catalogue expired');
+  out.textContent=lines.join('\n');
+  state.expiry={wall:expiry,monotonic:performance.now()+remaining};
+  checkPlatformAmfExpiry();
+ }catch(_){if(state.epoch===epoch)resetPlatformAmf('Platform catalogue unavailable, denied, or expired. No local fallback.');}
+ finally{if(state.epoch===epoch)button.disabled=false;}
+}
+el('amf-catalogue-refresh')?.addEventListener('click',refreshPlatformAmf);
+document.addEventListener('visibilitychange',checkPlatformAmfExpiry);
+window.addEventListener('pageshow',checkPlatformAmfExpiry);
+window.addEventListener('focus',checkPlatformAmfExpiry);
+el('mcp-logs-refresh')?.addEventListener('click',()=>refreshMcpLogs());
+el('mcp-test-btn')?.addEventListener('click',async()=>{
+ const out=el('mcp-test-output');
+ out.hidden=false;
+ out.textContent='Running MCP initialize + tools/list…';
+ try{
+  const r1=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})});
+  const j1=await r1.json();
+  const r2=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list',params:{}})});
+  const j2=await r2.json();
+  const tools=(j2.result&&Array.isArray(j2.result.tools))?j2.result.tools:[];
+  out.textContent=JSON.stringify({initialize:j1.result||j1.error,tools_count:tools.length,tools:tools.map(t=>t.name)},null,2);
+ }catch(err){
+  out.textContent='MCP test failed: '+err.message;
+ }
+});
+el('cgrant-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('cgrant-form-state');
+ st.textContent='Saving grant…';
+ try{
+  const tools=(el('cgrant-tools').value||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const body={
+   pilot_id:el('cgrant-pilot').value.trim(),
+   connector_id:el('cgrant-connector').value,
+   allowed_tools:tools,
+   rate_limit_per_min:Number(el('cgrant-rate').value||0),
+   token_limit_monthly:Number(el('cgrant-tokens').value||0),
+   spend_limit_cents_monthly:Number(el('cgrant-spend').value||0),
+   expires_at:0,
+   active:el('cgrant-active').checked,
+  };
+  const r=await fetch('/v4/ship/connector-grants',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  st.textContent='Grant saved for pilot '+j.pilot_id+'.';
+  await refreshMcp();
+ }catch(err){
+  st.textContent=err.message;
+ }
+});
+
+
+// ---- Phase 5: Radio (Timeline, Chats, Inbox) & Cloud Blobs ----
+let activeRadioTab='timeline';
+const fmtBytes=b=>b>=1073741824?(b/1073741824).toFixed(b%1073741824?1:0)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?(b/1024).toFixed(1)+' KB':b+' B';
+function setRadioTab(t){
+ activeRadioTab=t;
+ document.querySelectorAll('#radio-tabs button').forEach(b=>b.classList.toggle('selected',b.dataset.rtab===t));
+ for(const name of ['timeline','chats','inbox','blobs']){
+  const pane=el('radio-pane-'+name);
+  if(pane)pane.hidden=name!==t;
+ }
+}
+document.querySelectorAll('#radio-tabs button').forEach(b=>b.addEventListener('click',()=>setRadioTab(b.dataset.rtab)));
+
+async function refreshRadio(controller){
+ await Promise.allSettled([
+  refreshRadioTimeline(controller),
+  refreshRadioChats(controller),
+  refreshRadioInbox(controller),
+  refreshShipBlobs(controller),
+ ]);
+}
+async function refreshRadioTimeline(controller){
+ const ul=el('radio-timeline-list'),st=el('radio-timeline-state');
+ if(!ul)return;
+ try{
+  const res=await get('/v4/radio/timeline',{controller});
+  const posts=Array.isArray(res.posts)?res.posts:[];
+  ul.replaceChildren();
+  for(const p of posts){
+   const li=node('li');
+   const head=node('div',undefined,'radio-item-head');
+   head.append(node('span',(p.scope==='public'?'Public':'Ship')+' · '+(p.author_kind==='AiAgent'?'AI Pilot':'Human')+' '+p.author_pilot_id.slice(0,8)),node('span',date(p.created_at)));
+   li.append(head,node('div',p.body,'radio-item-body'));
+   ul.append(li);
+  }
+  st.textContent=posts.length?(posts.length+' timeline broadcast(s)'):'No broadcasts yet. Post a Ship-wide or Ship-member public-scope update above.';
+ }catch(e){st.textContent='Timeline unavailable: '+e.message;}
+}
+async function refreshRadioChats(controller){
+ const ul=el('radio-chats-list'),st=el('radio-chats-state');
+ if(!ul)return;
+ const ch=(el('radio-chat-channel')?.value||'general').trim()||'general';
+ try{
+  const res=await get('/v4/radio/chats?channel='+encodeURIComponent(ch),{controller});
+  const msgs=Array.isArray(res.messages)?res.messages:[];
+  ul.replaceChildren();
+  for(const m of msgs){
+   const li=node('li');
+   const head=node('div',undefined,'radio-item-head');
+   head.append(node('span','#'+m.channel+' · '+(m.sender_kind==='AiAgent'?'AI Pilot':'Human')+' '+m.sender_pilot_id.slice(0,8)),node('span',date(m.created_at)));
+   li.append(head,node('div',m.body,'radio-item-body'));
+   ul.append(li);
+  }
+  st.textContent=msgs.length?(msgs.length+' message(s) in #'+res.channel):('No messages in #'+res.channel+' yet.');
+ }catch(e){st.textContent='Chats unavailable: '+e.message;}
+}
+async function refreshRadioInbox(controller){
+ const ul=el('radio-inbox-list'),st=el('radio-inbox-state'),badge=el('radio-inbox-badge');
+ if(!ul)return;
+ try{
+  const res=await get('/v4/radio/inbox',{controller});
+  const items=Array.isArray(res.items)?res.items:[];
+  const unread=res.unread_count||0;
+  if(badge){badge.textContent=String(unread);badge.hidden=unread===0;}
+  ul.replaceChildren();
+  for(const it of items){
+   const li=node('li',undefined,it.read?'':'radio-unread');
+   const head=node('div',undefined,'radio-item-head');
+   head.append(node('span','['+it.kind.toUpperCase()+'] '+it.subject+' · from '+it.sender_pilot_id.slice(0,8)),node('span',date(it.created_at)));
+   li.append(head,node('div',it.body,'radio-item-body'));
+   if(!it.read){
+    const btn=node('button','Mark Read');
+    btn.type='button';
+    btn.style.marginTop='6px';
+    btn.addEventListener('click',async()=>{
+     btn.disabled=true;
+     try{
+      const response=await fetch('/v4/radio/inbox/'+encodeURIComponent(it.id)+'/read',{method:'POST',credentials:'same-origin'});
+      if(!response.ok)throw Error('Mark read failed ('+response.status+').');
+      await refreshRadioInbox();
+     }catch(error){
+      btn.disabled=false;
+      st.textContent=error.message;
+     }
+    });
+    li.append(btn);
+   }
+   ul.append(li);
+  }
+  st.textContent=items.length?(items.length+' inbox item(s) · '+unread+' unread'):'Inbox is empty.';
+ }catch(e){st.textContent='Inbox unavailable: '+e.message;}
+}
+async function refreshShipBlobs(controller){
+ const tbody=el('radio-blobs-list'),st=el('radio-blobs-state'),pill=el('radio-quota-pill');
+ if(!tbody)return;
+ try{
+  const res=await get('/v4/ship/blobs',{controller});
+  const blobs=Array.isArray(res.blobs)?res.blobs:[];
+  const used=res.cloud_storage_used_bytes||0,quota=res.cloud_storage_quota_bytes||0;
+  if(pill)pill.textContent='Cloud storage: '+fmtBytes(used)+' / '+fmtBytes(quota)+(quota===0?' (Base/Local · text-only)':'');
+  tbody.replaceChildren();
+  for(const b of blobs){
+   const tr=node('tr');
+   for(const text of [b.filename,b.content_type,fmtBytes(b.size_bytes),b.sha256.slice(0,16)+'…'])tr.append(node('td',text));
+   const idCell=node('td');
+   const idValue=node('code',b.id);
+   idValue.title='Full content-addressed blob ID';
+   idCell.append(idValue);
+   tr.append(idCell,node('td',String(b.ref_count)),node('td',date(b.created_at)));
+   const action=node('td');
+   const link=document.createElement('a');
+   link.href='/v4/ship/blobs/'+encodeURIComponent(b.id);
+   link.download=b.filename;
+   link.rel='noopener';
+   link.textContent='Download';
+   action.append(link);
+   tr.append(action);
+   tbody.append(tr);
+  }
+  st.textContent=blobs.length?(blobs.length+' content-addressed blob(s) stored'):(quota===0?'0 GB Base/Local plan: text-only Radio enabled. Upgrade to 10 GB or 50 GB for Cloud Blobs.':'No cloud blobs uploaded yet.');
+ }catch(e){st.textContent='Cloud blobs unavailable: '+e.message;}
 }
 
-pub type AmfUpstream = Arc<
-    dyn Fn(
-            &[u8; 32],
-            &str,
-            &str,
-            u64,
-            &str,
-            serde_json::Value,
-        ) -> Result<serde_json::Value, AmfUpstreamError>
-        + Send
-        + Sync,
->;
+el('radio-post-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-post-state');st.textContent='Posting…';
+ try{
+  const r=await fetch('/v4/radio/timeline',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({scope:el('radio-post-scope').value,body:el('radio-post-body').value})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('radio-post-body').value='';st.textContent='Broadcast posted.';
+  await refreshRadioTimeline();
+ }catch(err){st.textContent=err.message;}
+});
+el('radio-chat-load')?.addEventListener('click',()=>refreshRadioChats());
+el('radio-chat-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-chat-state');st.textContent='Sending…';
+ try{
+  const r=await fetch('/v4/radio/chats',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({channel:el('radio-chat-channel').value,body:el('radio-chat-body').value})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('radio-chat-body').value='';st.textContent='Sent to #'+j.channel+'.';
+  await refreshRadioChats();
+ }catch(err){st.textContent=err.message;}
+});
+el('radio-inbox-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-inbox-form-state');st.textContent='Sending…';
+ try{
+  const rec=el('radio-inbox-recipient').value.trim();
+  const payload={kind:el('radio-inbox-kind').value,subject:el('radio-inbox-subject').value,body:el('radio-inbox-body').value};
+  if(rec)payload.recipient_pilot_id=rec;
+  const r=await fetch('/v4/radio/inbox',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('radio-inbox-subject').value='';el('radio-inbox-body').value='';st.textContent='Delivered to Inbox.';
+  await refreshRadioInbox();
+ }catch(err){st.textContent=err.message;}
+});
+el('radio-blob-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-blob-form-state');st.textContent='Uploading…';
+ try{
+  const fileInput=el('radio-blob-file');
+  const file=fileInput&&fileInput.files&&fileInput.files[0];
+  let payload={filename:el('radio-blob-name').value.trim(),content_type:el('radio-blob-type').value.trim()||'application/octet-stream'};
+  if(file){
+   if(!payload.filename)payload.filename=file.name;
+   if(file.type)payload.content_type=file.type;
+   const buf=new Uint8Array(await file.arrayBuffer());
+   let bin='';for(let i=0;i<buf.length;i++)bin+=String.fromCharCode(buf[i]);
+   payload.content_base64=btoa(bin);
+  }else{
+   payload.text=el('radio-blob-text').value;
+  }
+  const r=await fetch('/v4/ship/blobs',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Upload rejected ('+r.status+')'));
+  el('radio-blob-text').value='';if(fileInput)fileInput.value='';
+  st.textContent=j.deduplicated?'Deduplicated existing blob (ref_count='+j.blob.ref_count+').':'Blob stored ('+fmtBytes(j.blob.size_bytes)+').';
+  await refreshShipBlobs();
+ }catch(err){st.textContent=err.message;}
+});
 
-/// Explicit historical lab composition only. Its optional response cannot
-/// prove whether a mutating request ran, so never classify None as a known
-/// non-effect or retry it. The normal platform path returns typed outcomes.
-pub type LegacyAmfUpstream = Arc<
-    dyn Fn(&[u8; 32], &str, &str, u64, &str, serde_json::Value) -> Option<serde_json::Value>
-        + Send
-        + Sync,
->;
+// Phase 6: Gateway webhooks and approvals, server transfers, Activity event bus.
+(()=>{
+ let master=false, identityShip=null, servers=[], busy=false;
+ const when=t=>t?new Date(t*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST':'—';
+ const short=id=>id?String(id).slice(0,8):'—';
+ const modeName=m=>m==='level3_backend_executor'?'Level 3 Backend Executor':'Local Direct (IP 1 → IP 2)';
+ async function api(path,method='GET',body){
+  const opts={method,credentials:'same-origin',cache:'no-store',redirect:'error',headers:{Accept:'application/json'}};
+  if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
+  const r=await fetch(path,opts);
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Request failed ('+r.status+')'));
+  if(method==='GET')return await collectPages(path,j,async next=>{
+   const response=await fetch(next,opts);
+   const page=await response.json().catch(()=>({}));
+   if(!response.ok)throw Error(page.message||page.error||('Request failed ('+response.status+')'));
+   return page;
+  });
+  return j;
+ }
+ function button(text,fn){const b=node('button',text);b.type='button';b.addEventListener('click',fn);return b;}
+ function rows(id,data,cols,empty='No records yet.'){
+  const body=el(id);body.replaceChildren();
+  if(!data.length){const tr=node('tr'),td=node('td',empty);td.colSpan=cols;tr.append(td);body.append(tr);return;}
+  for(const values of data){const tr=node('tr');for(const v of values){const td=node('td');if(v instanceof Node)td.append(v);else td.textContent=v===null||v===undefined?'—':String(v);tr.append(td);}body.append(tr);}
+ }
+ async function guarded(stateId,fn){
+  try{await fn();}catch(e){el(stateId).textContent=e.message;}
+ }
+ async function identity(){
+  const s=await api('/v4/ship');
+  master=s.role==='Master'&&s.pilot_kind==='Human';identityShip=s.ship;
+  el('p6-ap-submit').textContent=master?'Test AI Guardrail':'Request Approval';
+  el('p6-tr-ai').parentElement.hidden=!master;
+ }
+ async function loadWebhooks(){
+  const [w,d]=await Promise.all([api('/v4/webhooks'),api('/v4/webhooks/deliveries')]);
+  const ref=el('p6-wh-ref'),prev=ref.value;ref.replaceChildren();
+  for(const s of w.webhook_secrets||[]){const o=node('option',s.label);o.value=s.secret_id;ref.append(o);}
+  if([...ref.options].some(o=>o.value===prev))ref.value=prev;
+  const names=new Map(w.webhooks.map(x=>[x.id,x.name]));
+  rows('p6-webhooks',w.webhooks.map(x=>{
+   const actions=node('div',undefined,'p6-actions');
+   actions.append(button(x.enabled?'Disable':'Enable',()=>guarded('p6-webhooks-state',async()=>{await api('/v4/webhooks/'+x.id+'/toggle','POST',{});await loadWebhooks();})));
+   if(x.enabled)actions.append(button('Send test',()=>guarded('p6-webhooks-state',async()=>{el('p6-webhooks-state').textContent='Sending test event…';const r=await api('/v4/webhooks/'+x.id+'/test','POST',{});await loadWebhooks();el('p6-webhooks-state').textContent='Test delivery: '+r.status+(r.last_error?' — '+r.last_error:'');})));
+   actions.append(button('Delete',()=>guarded('p6-webhooks-state',async()=>{if(!window.confirm('Delete webhook '+x.name+'?'))return;await api('/v4/webhooks/'+x.id,'DELETE');await loadWebhooks();})));
+   return [x.name,x.url,x.topics.join(', '),x.secret_ref?'Vault '+short(x.secret_ref):'Unsigned',x.enabled?'Enabled':'Disabled',actions];
+  }),6,'No webhook subscriptions yet.');
+  rows('p6-deliveries',d.deliveries.map(x=>[when(x.created_at),names.get(x.subscription_id)||short(x.subscription_id),x.status,x.http_status,x.attempts,x.last_error]),6,'No webhook deliveries yet.');
+ }
+ async function loadApprovals(){
+  const a=await api('/v4/approvals');
+  rows('p6-approvals',a.approvals.map(x=>{
+   let decision=x.decided_by_master_id?short(x.decided_by_master_id):'—';
+   if(x.status==='Pending'&&a.can_decide){
+    decision=node('div',undefined,'p6-actions');
+    for(const [label,verb] of [['Approve','approve'],['Deny','deny']])decision.append(button(label,()=>guarded('p6-approvals-state',async()=>{
+     try{await api('/v4/approvals/'+x.id+'/'+verb,'POST',{});el('p6-approvals-state').textContent=verb==='approve'?'Request approved.':'Request denied.';}
+     finally{await loadApprovals();}
+    })));
+   }
+   return [when(x.created_at),x.action_kind,x.target_summary,short(x.requested_by_pilot_id)+' ('+x.requested_by_kind+')',x.status,decision];
+  }),6,'No approval requests yet.');
+ }
+ async function loadTransfers(){
+  const t=await api('/v4/transfers');
+  servers=t.servers||[];
+  el('p6-tr-current').textContent=modeName(t.executor_mode_allowed);
+  el('p6-tr-plan').textContent=({base_local:'Base / Local',standard_10g:'Standard (10 GB)',level3_pro_50g:'Level 3 Pro (50 GB)'})[t.plan_tier]||t.plan_tier;
+  for(const [i,id] of ['p6-tr-source','p6-tr-dest'].entries()){
+   const sel=el(id),prev=sel.value;sel.replaceChildren();
+   for(const s of servers){const o=node('option',s.name+(s.address?' ('+s.address+')':''));o.value=s.id;sel.append(o);}
+   if(servers.some(s=>s.id===prev))sel.value=prev;else if(servers.length)sel.value=servers[Math.min(i,servers.length-1)].id;
+  }
+  const name=id=>(servers.find(s=>s.id===id)||{}).name||short(id);
+  rows('p6-transfers',t.transfers.map(x=>{
+   let action='—';
+   if(t.can_execute&&x.status==='Queued'&&x.executor_mode==='level3_backend_executor'){
+    action=button('Execute',()=>guarded('p6-transfers-state',async()=>{
+     el('p6-transfers-state').textContent='Executing transfer…';
+     try{const r=await api('/v4/transfers/'+x.id+'/execute','POST',{});el('p6-transfers-state').textContent='Transfer '+r.transfer.status+'.';}
+     finally{await loadTransfers();}
+    }));
+   }
+   return [when(x.created_at),name(x.source_server_id)+':'+x.source_path,name(x.dest_server_id)+':'+x.dest_path,modeName(x.executor_mode),x.status,x.bytes_transferred,x.note,action];
+  }),8,'No server transfers yet.');
+ }
+ async function loadActivity(){
+  const [e,a]=await Promise.all([api('/v4/events'),api('/v4/approvals')]);
+  rows('p6-events',e.events.map(x=>[when(x.created_at),x.topic,x.summary,short(x.actor_pilot_id)+' ('+x.actor_kind+')',short(x.authorized_by_master_id)]),5,'No Ship events yet.');
+  rows('p6-approval-history',a.approvals.map(x=>[when(x.created_at),x.action_kind,x.target_summary,short(x.acted_by_pilot_id||x.requested_by_pilot_id),x.status,short(x.decided_by_master_id),x.decision_note]),7,'No approval history yet.');
+ }
+ async function loadPage(){
+  const p=document.body.dataset.page;
+  if(!['gateway','servers','inventory','activity'].includes(p))return;
+  try{if(!identityShip||identityShip!==shipId)await identity();}catch(_){return;}
+  if(p==='gateway'){
+   await Promise.all([
+    guarded('p6-webhooks-state',async()=>{el('p6-webhooks-state').textContent='';await loadWebhooks();}),
+    guarded('p6-approvals-state',async()=>{await loadApprovals();})
+   ]);
+  }else if(p==='servers'||p==='inventory')await guarded('p6-transfers-state',loadTransfers);
+  else if(p==='activity')await guarded('p6-events-state',async()=>{await loadActivity();el('p6-events-state').textContent='';});
+ }
+ function signing(){
+  const v=el('p6-wh-signing').value;
+  el('p6-wh-secret-label').hidden=v!=='custom';
+  el('p6-wh-ref-label').hidden=v!=='existing';
+  el('p6-wh-secret').required=v==='custom';
+  el('p6-wh-ref').required=v==='existing';
+ }
+ el('p6-wh-signing').addEventListener('change',signing);
+ el('p6-webhook-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  guarded('p6-webhooks-state',async()=>{
+   const v=el('p6-wh-signing').value;
+   const body={name:el('p6-wh-name').value.trim(),url:el('p6-wh-url').value.trim(),topics:el('p6-wh-topics').value.split(',').map(x=>x.trim()).filter(Boolean),enabled:true};
+   if(v==='generate')body.generate_secret=true;
+   if(v==='custom')body.secret_value=el('p6-wh-secret').value;
+   if(v==='existing')body.secret_ref=el('p6-wh-ref').value;
+   const r=await api('/v4/webhooks','POST',body);
+   el('p6-webhook-form').reset();signing();
+   const box=el('p6-wh-generated');box.replaceChildren();box.hidden=!r.generated_secret;
+   if(r.generated_secret)box.append(node('p','Save this signing secret now. It will not be shown again.'),node('code',r.generated_secret),button('Dismiss',()=>{box.replaceChildren();box.hidden=true;}));
+   await loadWebhooks();el('p6-webhooks-state').textContent='Webhook saved.';
+  });
+ });
+ el('p6-approval-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  guarded('p6-approvals-state',async()=>{
+   await api('/v4/approvals','POST',{action_kind:el('p6-ap-action').value,target_summary:el('p6-ap-target').value.trim(),payload_json:{},simulate_ai:master});
+   el('p6-ap-target').value='';await loadApprovals();
+   el('p6-approvals-state').textContent='Approval requested; the Master was notified in Radio Inbox.';
+  });
+ });
+ el('p6-transfer-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  guarded('p6-transfers-state',async()=>{
+   try{
+    const r=await api('/v4/transfers','POST',{source_server_id:el('p6-tr-source').value,dest_server_id:el('p6-tr-dest').value,source_path:el('p6-tr-source-path').value.trim(),dest_path:el('p6-tr-dest-path').value.trim(),executor_mode:el('p6-tr-mode').value,simulate_ai:master&&el('p6-tr-ai').checked});
+    el('p6-transfers-state').textContent='Transfer '+r.transfer.status+'.';
+   }finally{await loadTransfers();}
+  });
+ });
+ el('p6-webhooks-refresh').addEventListener('click',()=>guarded('p6-webhooks-state',loadWebhooks));
+ el('p6-approvals-refresh').addEventListener('click',()=>guarded('p6-approvals-state',loadApprovals));
+ el('p6-transfers-refresh').addEventListener('click',()=>guarded('p6-transfers-state',loadTransfers));
+ el('p6-events-refresh').addEventListener('click',()=>guarded('p6-events-state',loadActivity));
+ const observer=new MutationObserver(()=>{loadPage();});
+ observer.observe(document.body,{attributes:true,attributeFilter:['data-page']});
+ window.addEventListener('arcum-ship-refreshed',()=>{identityShip=null;el('p6-wh-generated').replaceChildren();el('p6-wh-generated').hidden=true;loadPage();});
+ setInterval(async()=>{
+  if(busy||document.hidden||document.body.dataset.page!=='activity')return;
+  busy=true;try{await guarded('p6-events-state',loadActivity);}finally{busy=false;}
+ },10000);
+ signing();
+})();
 
-pub fn legacy_amf_upstream(upstream: LegacyAmfUpstream) -> AmfUpstream {
-    Arc::new(move |pin, ship, pilot, expires, method, params| {
-        upstream(pin, ship, pilot, expires, method, params).ok_or(if method == "amf/call" {
-            AmfUpstreamError::OutcomeUnknown
-        } else {
-            AmfUpstreamError::Unavailable
-        })
-    })
+
+// Phase 8 enrollment: new read-only bulk flow only in Servers / Inventory.
+// Legacy per-device access remains the existing separate control.
+function bulkState(){return resetBulkEnrollment.state??={epoch:0,controller:null,timer:null};}
+function resetBulkEnrollment(close=false){
+ const state=bulkState();state.epoch++;state.controller?.abort();state.controller=null;clearTimeout(state.timer);
+ el('phase8-token').value='';el('phase8-install-command').textContent='';el('phase8-token-result').hidden=true;
+ el('phase8-enroll-result').textContent='';el('phase8-enroll-form').querySelector('button[type=submit]').disabled=false;
+ resetIdentityView();resetAgentAudit();
+ if(close)el('phase8-enroll-panel').hidden=true;
+}
+function bulkAllowed(){return uuid(shipId)&&!el('enroll-open').hidden&&(page==='servers'||page==='inventory');}
+function updateBulkEnrollment(){el('phase8-enroll-open').hidden=!bulkAllowed();if(!bulkAllowed())resetBulkEnrollment(true);}
+el('phase8-enroll-open').addEventListener('click',()=>{
+ if(!bulkAllowed())return;
+ resetBulkEnrollment();el('phase8-enroll-panel').hidden=false;el('phase8-enroll-panel').scrollIntoView({block:'start'});
+ const select=el('phase8-revoke-resource');select.replaceChildren();
+ const blank=node('option','Select a server');blank.value='';select.append(blank);
+ for(const r of inventoryData?.resources.filter(isServer)||[]){const o=node('option',r.name);o.value=r.id;select.append(o);}
+
+});
+el('phase8-enroll-close').addEventListener('click',()=>resetBulkEnrollment(true));
+el('phase8-enroll-form').addEventListener('submit',async e=>{
+ e.preventDefault();if(!bulkAllowed())return;
+ resetBulkEnrollment();const ship=shipId,state=bulkState(),epoch=state.epoch;
+ const count=Number(el('phase8-count').value),ttl=Number(el('phase8-ttl').value);
+ if(!Number.isSafeInteger(count)||count<1||count>100||![300,600,900].includes(ttl))return;
+ const expires_at=Math.floor(Date.now()/1000)+ttl;
+ const controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden;
+ const button=e.target.querySelector('button[type=submit]');button.disabled=true;
+ const timeout=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ try{
+  const r=await fetch('/v4/enroll/tokens',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+     headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_ship:ship,count,expires_at}),signal:controller.signal});
+  if(!current())return;
+  if(!r.ok)throw Error('Enrollment token request refused ('+r.status+').');
+  const j=await r.json();
+  if(!current())return;
+  if(j.count!==count||j.expires_at!==expires_at||j.initial_permissions!=='read-only'||!(/^[a-f0-9-]{36}\.[a-f0-9]{64}$/).test(j.token))throw Error('Invalid enrollment result.');
+  el('phase8-token').value=j.token;
+  el('phase8-install-command').textContent="curl --fail --proto '=https' --output arcum-install.sh "+location.origin+"/v4/enroll/install.sh && sh arcum-install.sh";
+  el('phase8-token-result').hidden=false;
+  el('phase8-enroll-result').textContent='Read-only enrollment for '+count+' server(s); token expires '+date(expires_at)+'.';
+  state.timer=setTimeout(()=>{if(current()){resetBulkEnrollment();el('phase8-enroll-result').textContent='Enrollment token expired.';}},Math.max(0,expires_at*1000-Date.now()));
+ }catch(err){if(current())el('phase8-enroll-result').textContent=err.name==='AbortError'?'Issuance unconfirmed. Read current inventory before retrying.':err.message;}
+ finally{clearTimeout(timeout);if(current())button.disabled=false;}
+});
+el('phase8-token-copy').addEventListener('click',async()=>{
+ if(!bulkAllowed()||el('phase8-token-result').hidden||!el('phase8-token').value)return;
+ try{await navigator.clipboard.writeText(el('phase8-token').value);el('phase8-enroll-result').textContent='Token copied. Keep it private.';}catch{el('phase8-enroll-result').textContent='Clipboard unavailable.';}
+});
+el('phase8-command-copy').addEventListener('click',async()=>{
+ if(!bulkAllowed()||el('phase8-token-result').hidden)return;
+ try{await navigator.clipboard.writeText(el('phase8-install-command').textContent);}catch{el('phase8-enroll-result').textContent='Clipboard unavailable.';}
+});
+
+// Ship-local bindings only. Never infer runtime availability from registration.
+function resetBindings(message=''){
+ const state=resetBindings.state??={epoch:0};
+ state.epoch++;
+ state.controller?.abort();
+ el('providers-list').replaceChildren();
+ el('providers-status').textContent=message;
+ el('providers-add').hidden=true;
+ el('providers-add').reset();
+ resetProviderKey();
+ el('providers-read').disabled=false;
+ return state;
+}
+async function shipBindings(change){
+ const ship=shipId;
+ if(!uuid(ship)||page!=='gateway')return;
+ const master=!el('enroll-open').hidden;
+ if(change&&(!master||change.ship!==ship))return;
+ const state=resetBindings('Reading Ship bindings…'),epoch=state.epoch;
+ const current=()=>state.epoch===epoch&&shipId===ship&&page==='gateway';
+ const controller=state.controller=new AbortController();
+ el('providers-read').disabled=true;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ let saved=false;
+ try{
+  if(change){
+   const remove=change.id!==undefined;
+   if(remove&&!uuid(change.id))throw Error();
+   const request=fetch('/v4/gateway/providers'+(remove?'/'+change.id:''),{
+    method:remove?'DELETE':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+    signal:controller.signal,headers:{'Content-Type':'application/json'},
+    body:remove?undefined:JSON.stringify({expected_ship:ship,expected_pilot:resetBindings.pilot,provider:change.kind,name:change.name,secret_value:change.secret})
+   });
+   delete change.secret;
+   const r=await request;
+   if(!current())return;
+   if(r.status!==(remove?204:201))throw Error();
+   if(!remove){
+    const result=await r.json();
+    if(!current())return;
+    if(result.binding?.ship!==ship||result.binding.kind!==change.kind||result.has_vault_secret!==(change.kind!=='local_llm')||!uuid(result.binding.id)
+       ||result.canonical_activation!=='not_granted_by_registration')throw Error();
+    change.id=result.binding.id;
+   }
+   saved=true;
+  }
+  const c=await get('/v4/gateway/catalog',{controller});
+  if(!current())return;
+  if(c.ship!==ship||!uuid(c.pilot)||c.pilot!==resetBindings.pilot||!Array.isArray(c.registered))throw Error();
+  const ids=new Set(),rows=document.createDocumentFragment();
+  for(const {binding:b,name,has_vault_secret:vault} of c.registered){
+   if(b.ship!==ship||!uuid(b.id)||ids.has(b.id)||typeof name!=='string'||typeof vault!=='boolean'
+      ||typeof b.enabled!=='boolean'||!Number.isSafeInteger(b.revision)||b.revision<1
+      ||!['local_llm','open_ai','hugging_face'].includes(b.kind))throw Error();
+   ids.add(b.id);
+   const row=node('li',name+' · '+b.kind+' · '+(b.enabled?'Enabled':'Disabled')+' · revision '+b.revision+(vault?' · Vault linked':''));
+   if(master&&b.enabled){
+    const button=node('button','Disable binding');
+    button.type='button';
+    button.addEventListener('click',()=>{
+     if(current()&&confirm('Disable this Ship binding?'))shipBindings({ship,id:b.id});
+    });
+    row.append(' ',button);
+   }
+   if(b.enabled&&uuid(c.pilot)&&vault===(b.kind!=='local_llm'))providerActions(row,c,b,current,controller,master);
+   rows.append(row);
+  }
+  if(change&&!c.registered.some(({binding:b})=>b.id===change.id&&(change.name?b.kind===change.kind:!b.enabled)))throw Error();
+  el('providers-list').replaceChildren(rows);
+  el('providers-status').textContent=(saved?'Change verified. ':'')+ids.size+' registered on this Ship.';
+  el('providers-add').hidden=!master;
+ }catch{
+  if(current())resetBindings(change?'Change unconfirmed. Read bindings before retrying.':'Ship bindings unavailable. Refresh your session or check access.');
+ }finally{
+  clearTimeout(timer);
+  if(current())el('providers-read').disabled=false;
+ }
+}
+el('providers-read').addEventListener('click',()=>shipBindings());
+el('providers-add').addEventListener('submit',e=>{
+ e.preventDefault();
+ const name=el('providers-name').value.trim();
+ const kind=el('providers-kind').value;
+ const secret=kind==='local_llm'?undefined:el('providers-key').value;
+ el('providers-key').value='';
+ if(kind!=='local_llm'&&(!secret||!/^[!-~]{1,4096}$/.test(secret)||!isSecureContext||location.protocol!=='https:')){
+  el('providers-status').textContent='A valid Vault key and HTTPS are required.';
+  return;
+ }
+ if(name&&!e.currentTarget.hidden)shipBindings({ship:shipId,name,kind,secret});
+});
+
+function resetProviderKey(){
+ const local=el('providers-kind').value==='local_llm',key=el('providers-key');
+ key.value='';
+ key.disabled=local;
+ key.required=!local;
+ el('providers-key-wrap').hidden=local;
+ el('providers-submit').textContent=local?'Register local LLM':'Register with Vault';
+}
+el('providers-kind').addEventListener('change',resetProviderKey);
+window.addEventListener('pagehide',()=>resetBindings());
+const gatewayBytes=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(x=>Number.isInteger(x)&&x>=0&&x<=255);
+async function receiptText(reply,params,limit){
+ const bytes=reply.payload;
+ if(!bytes?.length||bytes.length>8192||!gatewayBytes(bytes,bytes.length))throw Error();
+ const r=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bytes)));
+ const hash=await crypto.subtle.digest('SHA-256',Uint8Array.from(params.payload));
+ const digest=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+ const proof=r.workload_receipt;
+ if(JSON.stringify(r.nonce)!==JSON.stringify(params.nonce)||r.request_digest!==digest||
+    !Number.isInteger(r.tokens)||r.tokens<1||r.tokens>limit||typeof r.text!=='string'||!r.text.trim()||
+    new TextEncoder().encode(r.text).length>4096||r.text.includes('\0')||
+    !/^[a-f0-9]{64}$/.test(r.metadata_digest)||!r.caller||
+    proof?.mode!=='host_managed_not_fully_activated'||!(proof.task_id>0&&proof.attempt>0)||
+    !/^[a-f0-9]{64}$/.test(proof.artifact_metadata_digest)||
+    ![proof.admission,proof.execution].every(v=>gatewayBytes(v,32)&&v.some(Boolean)))throw Error();
+ return r.text+'\n'+r.tokens+' measured tokens · Host-managed receipt · request '+digest;
+}
+function providerActions(row,c,b,current,controller,master){
+ const p=c.platform,now=()=>Math.floor(Date.now()/1000);
+ const provider={local_llm:'ai.local-llm',open_ai:'ai.openai',hugging_face:'ai.huggingface'}[b.kind];
+ const out=node('pre','No qualified operation in the current catalogue.','mcp-output');
+ out.setAttribute('role','status');
+ row.append(out);
+ if(c.platform_status!=='current'||p?.guard!=='required_per_call'||!Number.isSafeInteger(p.revision)||p.revision<1||
+    !Number.isSafeInteger(p.expires)||p.expires<=now()||!/^[a-f0-9]{64}$/.test(p.digest)||!Array.isArray(p.services))return;
+ const services=p.services.filter(s=>s.provider===provider);
+ if(services.length!==1)return;
+ const {service,operations}=services[0];
+ const health=master&&operations.find(op=>op==='health'||op==='provider.health');
+ const infer=b.kind==='local_llm'&&service==='ai.local-inference'&&operations.includes('ai.infer');
+ if(!health&&!infer)return;
+ const expected={ship:c.ship,pilot:c.pilot,revision:b.revision};
+ const prompt=node('textarea'),limit=node('input'),buttons=[];
+ prompt.placeholder='Prompt for the local model';
+ prompt.maxLength=2048;
+ limit.type='number';limit.min='1';limit.max='128';limit.value='12';
+ out.textContent=service+' · catalogue '+p.revision+' · expires '+new Date(p.expires*1000).toISOString();
+ function button(label,op){
+  const control=node('button',label);
+  control.type='button';
+  control.addEventListener('click',()=>send(op));
+  buttons.push(control);
+  row.append(control);
+ }
+ if(health)button('Test provider',health);
+ if(infer){
+  const label=node('label','Local prompt'),count=node('label','Maximum tokens');
+  label.append(prompt);count.append(limit);row.append(label,count);
+  button('Run local inference','ai.infer');
+ }
+ let pending=null,busy=false;
+ function expire(){
+  if(!current())return;
+  const remaining=(pending?.params.expires??p.expires)-now();
+  if(remaining>0){timer=setTimeout(expire,Math.min(remaining*1000,2147483647));return;}
+  pending=null;prompt.value='';buttons.forEach(x=>x.disabled=true);
+  out.textContent='Expired. Read Ship providers again.';
+ }
+ let timer;
+ controller.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+ expire();
+ async function send(operation){
+  if(!current()||busy||now()>=p.expires)return;
+  const test=operation!=='ai.infer',max_tokens=pending?.limit??Number(limit.value);
+  if(!test&&!pending&&(!prompt.value.trim()||new TextEncoder().encode(prompt.value).length>2048||
+     prompt.value.includes('\0')||!Number.isInteger(max_tokens)||max_tokens<1||max_tokens>128)){
+   out.textContent='Enter a prompt up to 2048 bytes and a token limit from 1 to 128.';return;
+  }
+  const payload=Array.from(new TextEncoder().encode(JSON.stringify(test?{}:{prompt:prompt.value,max_tokens})));
+  if(payload.length>4096){out.textContent='Encoded prompt exceeds 4096 bytes.';return;}
+  const params=pending?.params??{service,operation,payload,revision:p.revision,digest:p.digest,
+   expires:Math.min(p.expires,now()+120),nonce:Array.from(crypto.getRandomValues(new Uint8Array(16)))};
+  if(now()>=params.expires||params.operation!==operation)return;
+  if(!test)prompt.value='';
+  const body=test?{expected,probe:params}:{expected,provider_id:b.id,params,approval_id:pending?.id};
+  busy=true;buttons.forEach(x=>x.disabled=true);
+  out.textContent='Waiting for canonical AMF…';
+  const timeout=setTimeout(()=>{if(current())resetBindings('Outcome unknown. Check activity before retrying.');},125000);
+  try{
+   const response=await fetch(test?'/v4/gateway/providers/'+b.id+'/test':'/v4/gateway/invoke',{
+    method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+   const result=await response.json();
+   if(!current()||now()>=params.expires)throw Error();
+   if(!test&&!pending&&response.status===403&&result.error==='approval_required'&&uuid(result.approval_id)){
+    pending={id:result.approval_id,params,limit:max_tokens};
+    prompt.disabled=limit.disabled=true;
+    const retry=buttons.at(-1);
+    retry.textContent='Submit approved request';retry.disabled=false;
+    out.textContent='Awaiting Master approval '+pending.id+'. Submit only after approval.';
+    busy=false;clearTimeout(timer);expire();return;
+   }
+   if(!response.ok)throw Error();
+   const message=test?'AMF probe returned. Health is unverified.':await receiptText(result,params,max_tokens);
+   if(!current()||now()>=params.expires)throw Error();
+   if(test){
+    // A probe response without independent health evidence is not a
+    // qualified success; require an explicit catalogue refresh.
+    out.textContent=message+' Read Ship providers again before a new action.';
+    return;
+   }
+   // Only a verified receipt permits a fresh, explicitly entered action.
+   // Never reuse an approval, nonce or payload, and never auto-resubmit.
+   pending=null;busy=false;prompt.disabled=limit.disabled=false;
+   buttons.at(-1).textContent='Run local inference';
+   clearTimeout(timer);
+   if(now()<p.expires){
+    buttons.forEach(x=>x.disabled=false);
+    out.textContent=message;
+    timer=setTimeout(expire,Math.min((p.expires-now())*1000,2147483647));
+   }else expire();
+  }catch{
+   if(current())out.textContent='No verified result. Check activity before retrying.';
+  }finally{clearTimeout(timeout);}
+ }
 }
 
-fn amf_rpc(
-    upstream: Option<&AmfUpstream>,
-    pin: Option<&[u8; 32]>,
-    ship: &str,
-    pilot: &str,
-    expires: u64,
-    req: JsonRpcRequest,
-) -> serde_json::Value {
-    let Some((upstream, pin)) = upstream.zip(pin) else {
-        return jsonrpc_err(req.id, -32003, "AMF unavailable", None);
-    };
-    match upstream(pin, ship, pilot, expires, &req.method, req.params) {
-        Ok(result) => jsonrpc_ok(req.id, result),
-        Err(AmfUpstreamError::InvalidRequest) => {
-            jsonrpc_err(req.id, -32602, "Invalid AMF request", None)
-        }
-        Err(AmfUpstreamError::Denied) => jsonrpc_err(
-            req.id,
-            -32003,
-            "AMF request refused; no result released",
-            Some(serde_json::json!({"outcome":"refused","retryable":false})),
-        ),
-        Err(AmfUpstreamError::Unavailable) => jsonrpc_err(
-            req.id,
-            -32005,
-            "AMF unavailable before submission or during discovery",
-            Some(serde_json::json!({"outcome":"unavailable","retryable":false})),
-        ),
-        Err(AmfUpstreamError::OutcomeUnknown) => jsonrpc_err(
-            req.id,
-            -32004,
-            "AMF operation outcome unknown; do not retry automatically",
-            Some(serde_json::json!({"outcome":"unknown","retryable":false})),
-        ),
-    }
-}
 
-pub struct NativeBridge {
-    amf_upstream: Option<AmfUpstream>,
-    registry: ShipRuntimeRegistry,
-    catalog: BridgeCatalog,
-    commercial: Option<ShipCommercial>,
-    vault: Option<arcum_store::vault::VaultStore>,
-    radio: Option<arcum_store::radio::RadioStore>,
-    connectors: Option<arcum_store::ship_authority::connectors::ShipConnectorStore>,
-    observations: Option<Arc<crate::native_observation::Hub>>,
-    files: Option<FileAccess>,
-    terminals: Option<Arc<TerminalAccess>>,
-    install_tokens: Option<(
-        arcum_store::ship_authority::enrollment::ShipEnrollmentStore,
-        String,
-    )>,
+// Exact current Phase 8 generation metadata. Never infer authority from a
+// resource name, cached inventory card or previous status response.
+function resetIdentityView(){
+ const state=resetIdentityView.state??={epoch:0,controller:null,value:null};state.epoch++;
+ state.controller?.abort();state.controller=null;state.value=null;
+ el('phase8-revoke').hidden=true;el('phase8-renew').hidden=true;el('phase8-identity-result').textContent='';
+ return state;
 }
-impl NativeBridge {
-    /// Install the trusted Zero Horizon consumer during startup only.
-    pub fn with_amf_upstream(mut self, upstream: AmfUpstream) -> Self {
-        self.amf_upstream = Some(upstream);
-        self
-    }
+async function readEnrollmentIdentity(revoke=false){
+ if(!bulkAllowed()||el('phase8-enroll-panel').hidden)return;
+ const ship=shipId,resource=el('phase8-revoke-resource').value;
+ if(!uuid(resource))return;
+ const previous=resetIdentityView.state?.value;
+ if(revoke&&(!previous?.active||previous.ship!==ship||previous.resource!==resource||!confirm('Revoke this exact enrolled identity?')))return;
+ const state=resetIdentityView(),epoch=state.epoch,controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden&&resource===el('phase8-revoke-resource').value;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ try{
+  if(revoke){
+   const r=await fetch('/v4/enroll/revoke',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+     headers:{'Content-Type':'application/json'},body:JSON.stringify({resource,generation:previous.generation_id,request:crypto.randomUUID()}),signal:controller.signal});
+   if(!current())return;
+   if(r.status!==204)throw Error('Revocation refused or unconfirmed.');
+  }
+  const v=await get('/v4/enroll/identity/'+resource,{controller});
+  if(!current())return;
+  if(v.ship!==ship||v.resource!==resource||!uuid(v.generation_id)||!Number.isSafeInteger(v.generation)||v.generation<1||
+      typeof v.active!=='boolean'||typeof v.expired!=='boolean'||v.read_only!==true||!Number.isSafeInteger(v.expires_at))throw Error('Identity evidence unavailable.');
+  if(revoke&&(v.active||v.generation_id!==previous.generation_id))throw Error('Revocation unconfirmed.');
+  state.value=v;
+  el('phase8-identity-result').textContent=(revoke?'Revocation verified. ':'')+'Generation '+v.generation+' · '+(v.active?(v.expired?'Expired':'Active'):'Revoked')+' · read-only';
+  el('phase8-revoke').hidden=!v.active;el('phase8-renew').hidden=!v.active;
+ }catch(err){if(current())el('phase8-identity-result').textContent=err.name==='AbortError'?'Identity outcome unknown. Read again before acting.':err.message;}
+ finally{clearTimeout(timer);}
+}
+el('phase8-revoke-resource').addEventListener('change',resetIdentityView);
+el('phase8-identity-read').addEventListener('click',()=>readEnrollmentIdentity());
+el('phase8-revoke').addEventListener('click',()=>readEnrollmentIdentity(true));
 
-    pub fn new(registry: ShipRuntimeRegistry, catalog: BridgeCatalog) -> Self {
-        Self {
-            registry,
-            catalog,
-            commercial: None,
-            vault: None,
-            radio: None,
-            connectors: None,
-            amf_upstream: None,
-            observations: None,
-            files: None,
-            terminals: None,
-            install_tokens: None,
-        }
-    }
-    pub fn with_commercial(mut self, commercial: ShipCommercial) -> Self {
-        self.commercial = Some(commercial);
-        self
-    }
-    pub fn with_vault(mut self, vault: arcum_store::vault::VaultStore) -> Self {
-        self.vault = Some(vault);
-        self
-    }
-    pub fn with_radio(mut self, radio: arcum_store::radio::RadioStore) -> Self {
-        self.radio = Some(radio);
-        self
-    }
-    pub fn with_connectors(
-        mut self,
-        connectors: arcum_store::ship_authority::connectors::ShipConnectorStore,
-    ) -> Self {
-        self.connectors = Some(connectors);
-        self
-    }
-    pub(crate) fn with_observations(
-        mut self,
-        hub: Option<Arc<crate::native_observation::Hub>>,
-    ) -> Self {
-        self.observations = hub;
-        self
-    }
-    pub(crate) fn with_install_tokens(
-        mut self,
-        store: arcum_store::ship_authority::enrollment::ShipEnrollmentStore,
-        origin: String,
-    ) -> Self {
-        self.install_tokens = Some((store, origin));
-        self
-    }
-    /// Mount only a separately provisioned FileRuntime at this listener's
-    /// configured HTTPS origin. Enrollment issuance is separate authority.
-    pub fn with_file_runtime(
-        mut self,
-        runtime: Arc<dyn crate::native_files::FileRuntime>,
-        origin: String,
-    ) -> std::io::Result<Self> {
-        if !crate::native_runtime::valid_origin(&origin) {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        let runtime = arcum_infra::Compatibility::select(
-            arcum_infra::RuntimePath::V4Compatibility,
-            arcum_infra::v1::VERSION,
-            runtime,
-        )
-        .map_err(|_| std::io::ErrorKind::Unsupported)?;
-        self.files = Some(FileAccess {
-            runtime,
-            origin,
-            slots: Arc::new(tokio::sync::Semaphore::new(FILE_OPERATION_SLOTS)),
+el('phase8-renew').addEventListener('click',async()=>{
+ const v=resetIdentityView.state?.value;
+ if(!bulkAllowed()||!v?.active||v.ship!==shipId||v.resource!==el('phase8-revoke-resource').value)return;
+ const ship=shipId,resource=v.resource,generation=v.generation_id;
+ resetBulkEnrollment();
+ const state=bulkState(),epoch=state.epoch,controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden&&el('phase8-revoke-resource').value===resource;
+ const expires_at=Math.floor(Date.now()/1000)+600;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ el('phase8-enroll-result').textContent='Minting exact read-only renewal…';
+ try{
+  const response=await fetch('/v4/enroll/renew-token',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_ship:ship,resource,generation,expires_at}),signal:controller.signal});
+  if(!current())return;
+  if(!response.ok)throw Error('Renewal request refused ('+response.status+').');
+  const j=await response.json();
+  if(!current())return;
+  if(j.renewal!==true||j.count!==1||j.expires_at!==expires_at||j.initial_permissions!=='read-only'||!(/^[a-f0-9-]{36}\.[a-f0-9]{64}$/).test(j.token))throw Error('Invalid renewal result.');
+  el('phase8-token').value=j.token;
+  el('phase8-install-command').textContent="curl --fail --proto '=https' --output arcum-install.sh "+location.origin+"/v4/enroll/install.sh && sh arcum-install.sh";
+  el('phase8-token-result').hidden=false;
+  el('phase8-enroll-result').textContent='Renew only on the same enrolled device; its permanent identity and read-only scope stay unchanged. Token expires '+date(expires_at)+'.';
+  state.timer=setTimeout(()=>{if(current()){resetBulkEnrollment();el('phase8-enroll-result').textContent='Renewal token expired.';}},Math.max(0,expires_at*1000-Date.now()));
+ }catch(err){if(current())el('phase8-enroll-result').textContent=err.name==='AbortError'?'Renewal issuance unconfirmed. Read identity before retrying.':err.message;}
+ finally{clearTimeout(timer);}
+});
+
+
+// Explicit Master audit history request. No hidden refresh or trusted
+// health/closure inference from the device's signed self-report.
+function resetAgentAudit(){
+ const state=resetAgentAudit.state??={epoch:0,controller:null};state.epoch++;
+ state.controller?.abort();state.controller=null;
+ el('phase8-audit-result').textContent='';
+ el('phase8-audit-read').disabled=false;
+ return state;
+}
+async function readAgentAudit(){
+ if(!bulkAllowed()||el('phase8-enroll-panel').hidden)return;
+ const ship=shipId,state=resetAgentAudit(),epoch=state.epoch,controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ el('phase8-audit-read').disabled=true;
+ try{
+  const v=await get('/v4/agent/audit',{controller});
+  if(!current())return;
+  if(v.ship!==ship||v.source!=='signed_device_self_report'||v.closure_authority!==false||
+     !Array.isArray(v.events)||v.events.length>128)throw Error();
+  const seen=new Set(), lines=[];
+  for(const e of v.events){
+   if(!uuid(e.id)||seen.has(e.id)||!uuid(e.resource)||!uuid(e.connector)||
+      !Number.isSafeInteger(e.generation)||e.generation<1||!Number.isSafeInteger(e.observed_at)||e.observed_at<1||
+      !['online','offline','audit'].includes(e.kind)||typeof e.code!=='string'||!(/^[a-z0-9._-]{1,64}$/).test(e.code))throw Error();
+   seen.add(e.id);
+   lines.push(date(e.observed_at)+' · '+e.code+' · '+e.resource+' · generation '+e.generation);
+  }
+  el('phase8-audit-result').textContent=lines.length?lines.join('\n'):'No signed device audit retained.';
+ }catch{if(current())el('phase8-audit-result').textContent='Signed device audit unavailable.';}
+ finally{clearTimeout(timer);if(current())el('phase8-audit-read').disabled=false;}
+}
+el('phase8-audit-read').addEventListener('click',readAgentAudit);
+
+// Zero App Client · Account, Ship & Crew UI controller
+(function initZeroAppAccountPanel() {
+  const statusEl = document.getElementById("acc-status");
+  if (!statusEl) return;
+  let accountToken = null;
+  let activeShipId = null;
+
+  function setStatus(msg) {
+    statusEl.textContent = msg;
+  }
+
+  async function api(method, url, body) {
+    const headers = { "Accept": "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (accountToken) headers["Authorization"] = "Bearer " + accountToken;
+    const res = await fetch(url, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+
+  async function refreshMe() {
+    try {
+      const data = await api("GET", "/v4/accounts/me");
+      const acc = data.account || {};
+      document.getElementById("acc-handle").textContent = (acc.handle || "—") + " (" + (acc.account_kind || "") + ")";
+      document.getElementById("acc-role").textContent = data.role || "spectator";
+      document.getElementById("acc-level").textContent = acc.membership_level || "—";
+      const slots = acc.server_slot_limit && acc.server_slot_limit.fixed !== undefined
+        ? acc.server_slot_limit.fixed + " servers"
+        : "100+ servers";
+      const storage = acc.cloud_storage_quota_bytes !== null && acc.cloud_storage_quota_bytes !== undefined
+        ? Math.round(acc.cloud_storage_quota_bytes / (1024 * 1024 * 1024)) + " GB"
+        : "TBD";
+      document.getElementById("acc-quotas").textContent = slots + " / " + storage;
+
+      const ships = data.ships || [];
+      if (ships.length > 0 && !activeShipId) {
+        activeShipId = ships[0].ship.ship_id;
+        const shipInput = document.getElementById("crew-ship-id");
+        if (shipInput && !shipInput.value) shipInput.value = activeShipId;
+      }
+
+      const invBox = document.getElementById("acc-pending-invites");
+      const invites = data.pending_invites || [];
+      invBox.innerHTML = "";
+      if (invites.length > 0) {
+        const h = document.createElement("h4");
+        h.textContent = "Pending Crew Invitations";
+        invBox.appendChild(h);
+        invites.forEach((inv) => {
+          const row = document.createElement("div");
+          row.textContent = "Ship " + inv.ship_id + " (invited by " + inv.invited_by_account_id + ") ";
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = "Accept Invite";
+          btn.addEventListener("click", async () => {
+            try {
+              await api("POST", "/v4/accounts/invites/" + inv.invitation_id + "/accept");
+              setStatus("Invitation accepted. You are now Crew.");
+              await refreshMe();
+            } catch (err) {
+              setStatus("Accept failed: " + err.message);
+            }
+          });
+          row.appendChild(btn);
+          invBox.appendChild(row);
         });
-        Ok(self)
+      }
+      if (activeShipId) await refreshCrew(activeShipId);
+    } catch (_) {
+      // Not signed in with an account session yet.
     }
-    pub fn with_terminal_runtime(
-        mut self,
-        runtime: Arc<dyn crate::native_terminal::TerminalRuntime>,
-        origin: String,
-    ) -> std::io::Result<Self> {
-        if !crate::native_runtime::valid_origin(&origin) {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        self.terminals = Some(Arc::new(TerminalAccess {
-            runtime,
-            origin,
-            slots: Arc::new(tokio::sync::Semaphore::new(TERMINAL_SLOTS)),
-            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }));
-        Ok(self)
+  }
+
+  async function refreshCrew(shipId) {
+    const box = document.getElementById("acc-crew-list");
+    try {
+      const data = await api("GET", "/v4/accounts/ships/" + shipId + "/crew");
+      const members = data.memberships || [];
+      box.textContent = "Ship " + shipId + " (" + (data.ship_type || "no servers yet") + ") — Members: " +
+        members.map((m) => m.user_id + " [" + m.role + (m.active ? "" : ", revoked") + "]").join(", ");
+    } catch (_) {
+      box.textContent = "";
     }
-    fn catalog(&self) -> Catalog<'_> {
-        Catalog {
-            types: &self.catalog.types,
-            relations: &self.catalog.relations,
-            tools: &self.catalog.tools,
-            issuers: &self.catalog.issuers,
-        }
+  }
+
+  const regForm = document.getElementById("acc-register-form");
+  regForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(regForm);
+    try {
+      const data = await api("POST", "/v4/accounts/register", {
+        handle: fd.get("handle"),
+        display_name: fd.get("display_name"),
+        account_kind: fd.get("account_kind"),
+        password: fd.get("password"),
+      });
+      setStatus("Registered " + data.account.handle + " as " + data.role + " (" + data.account.membership_level + ").");
+      regForm.reset();
+    } catch (err) {
+      setStatus("Register failed: " + err.message);
     }
-    /// No legacy fallback. Missing verified account extension fails closed.
-    pub fn router(self) -> Router {
-        let router = Router::new()
-            .route("/v4/bridge", get(bridge_page))
-            .route("/v4/console-assets/{name}", get(terminal_asset))
-            .route(
-                "/v4/ship/console/open",
-                post(terminal_open).layer(axum::extract::DefaultBodyLimit::max(1024)),
-            )
-            .route(
-                "/v4/ship/console/exchange",
-                post(terminal_exchange).layer(axum::extract::DefaultBodyLimit::max(65536)),
-            )
-            .route(
-                "/v4/ship/console/close",
-                post(terminal_close).layer(axum::extract::DefaultBodyLimit::max(512)),
-            )
-            .route("/v4/bridge.js", get(bridge_script))
-            .route("/v4/bridge.css", get(bridge_style))
-            .route("/v4/server-files.js", get(file_script))
-            .route(
-                "/v4/ship/files",
-                post(files).layer(axum::extract::DefaultBodyLimit::max(16384)),
-            )
-            .route(
-                "/v4/ship/files/copy",
-                post(copy_file).layer(axum::extract::DefaultBodyLimit::max(8192)),
-            )
-            .route(
-                "/v4/ship/files/move",
-                post(move_resource_file).layer(axum::extract::DefaultBodyLimit::max(8192)),
-            )
-            .route("/v4/ship/bootstrap", get(bootstrap))
-            .route("/v4/ship/grants", get(grants))
-            .route(
-                "/v4/ship/install-token",
-                post(install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
-            )
-            .route(
-                "/v4/enroll/tokens",
-                post(phase8_install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
-            )
-            .route("/v4/enroll/identity/{resource}",get(phase8_identity_view))
-            .route("/v4/agent/audit", get(phase8_agent_audit_view))
-            .route("/v4/enroll/renew-token",post(phase8_renew_token).layer(axum::extract::DefaultBodyLimit::max(1024)))
-            .route(
-                "/v4/enroll/revoke",
-                post(phase8_revoke).layer(axum::extract::DefaultBodyLimit::max(1024)),
-            )
-            .route("/v4/ship/jobs", get(jobs))
-            .route("/v4/ship", get(ship))
-            .route("/v4/ship/inventory", get(inventory))
-            .route("/v4/ship/workspace", get(workspace))
-            .route("/v4/ship/entitlements", get(entitlements))
-            .route("/v4/gateway/catalog", get(gateway::catalog))
-            .route(
-                "/v4/gateway/providers",
-                post(gateway::register).layer(axum::extract::DefaultBodyLimit::max(8192)),
-            )
-            .route(
-                "/v4/gateway/providers/{id}/test",
-                post(gateway::test_provider).layer(axum::extract::DefaultBodyLimit::max(32768)),
-            )
-            .route(
-                "/v4/gateway/invoke",
-                post(gateway::invoke).layer(axum::extract::DefaultBodyLimit::max(65536)),
-            )
-            .route(
-                "/v4/gateway/providers/{id}",
-                axum::routing::delete(gateway::remove),
-            )
-            .route("/v4/ship/connector-templates", get(connector_templates))
-            .route(
-                "/v4/ship/connectors",
-                get(list_connectors)
-                    .post(create_connector)
-                    .layer(axum::extract::DefaultBodyLimit::max(8192)),
-            )
-            .route(
-                "/v4/ship/connectors/{id}/tools",
-                get(list_connector_tools)
-                    .post(create_connector_tool)
-                    .layer(axum::extract::DefaultBodyLimit::max(8192)),
-            )
-            .route(
-                "/v4/mcp",
-                get(mcp_discovery)
-                    .post(mcp_rpc)
-                    .layer(axum::extract::DefaultBodyLimit::max(65536)),
-            )
-            .route(
-                "/v4/ship/connector-grants",
-                get(list_connector_grants)
-                    .post(upsert_connector_grant)
-                    .layer(axum::extract::DefaultBodyLimit::max(8192)),
-            )
-            .route("/v4/ship/mcp/logs", get(list_mcp_logs))
-            .route(
-                "/v4/radio/timeline",
-                get(list_radio_timeline)
-                    .post(create_radio_timeline_post)
-                    .layer(axum::extract::DefaultBodyLimit::max(16384)),
-            )
-            .route(
-                "/v4/radio/chats",
-                get(list_radio_chats)
-                    .post(create_radio_chat_message)
-                    .layer(axum::extract::DefaultBodyLimit::max(16384)),
-            )
-            .route(
-                "/v4/radio/inbox",
-                get(list_radio_inbox)
-                    .post(create_radio_inbox_item)
-                    .layer(axum::extract::DefaultBodyLimit::max(16384)),
-            )
-            .route("/v4/radio/inbox/{id}/read", post(mark_radio_inbox_read))
-            .route(
-                "/v4/ship/blobs",
-                get(list_ship_blobs)
-                    .post(create_ship_blob)
-                    .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
-            )
-            .route("/v4/ship/blobs/{id}", get(get_ship_blob))
-            .route("/v4/connectors", get(list_connectors))
-            .route("/v4/terminal/orders", get(orders));
-        let state = Arc::new(self);
-        automation::routes(router)
-            .route_layer(axum::middleware::from_fn(crate::pagination::paginate_lists))
-            .route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                automation::record_existing_mutations,
-            ))
-            .with_state(state)
+  });
+
+  const loginForm = document.getElementById("acc-login-form");
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(loginForm);
+    try {
+      const data = await api("POST", "/v4/accounts/login", {
+        handle: fd.get("handle"),
+        password: fd.get("password"),
+      });
+      accountToken = data.token;
+      setStatus("Signed in as " + data.account.handle + " (" + data.role + ").");
+      loginForm.reset();
+      await refreshMe();
+    } catch (err) {
+      setStatus("Login failed: " + err.message);
     }
-}
-#[derive(Serialize)]
-struct ShipView {
-    ship: Uuid,
-    active_ship_id: Uuid,
-    ships: Vec<Uuid>,
-    pilot_id: Uuid,
-    pilot_kind: PilotKind,
-    role: ShipRole,
-    mode: &'static str,
-    membership_revision: u64,
-    policy_revision: u64,
-}
+  });
 
-fn account_ships(a: &VerifiedAccount, current: Uuid) -> Vec<Uuid> {
-    let mut ships: Vec<Uuid> = Vec::new();
-    if let Some(active) = a.active_ship_id() {
-        if !active.is_nil() {
-            ships.push(active);
-        }
+  const shipForm = document.getElementById("acc-create-ship-form");
+  shipForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(shipForm);
+    try {
+      const data = await api("POST", "/v4/accounts/ships", { name: fd.get("name") });
+      activeShipId = data.ship.ship_id;
+      document.getElementById("crew-ship-id").value = activeShipId;
+      setStatus("Created Ship " + data.ship.name + " (" + activeShipId + ") as sole Master.");
+      shipForm.reset();
+      await refreshMe();
+    } catch (err) {
+      setStatus("Create Ship failed: " + err.message);
     }
-    if !ships.contains(&current) {
-        ships.push(current);
+  });
+
+  async function crewAction(kind) {
+    const shipId = document.getElementById("crew-ship-id").value.trim();
+    const handle = document.querySelector("#acc-crew-form input[name=target_handle]").value.trim();
+    if (!shipId || !handle) {
+      setStatus("Ship ID and target handle are required.");
+      return;
     }
-    for &id in a.ships() {
-        if !id.is_nil() && !ships.contains(&id) {
-            ships.push(id);
-        }
+    try {
+      if (kind === "invite") {
+        await api("POST", "/v4/accounts/ships/" + shipId + "/invites", { invited_handle: handle });
+        setStatus("Crew invitation sent to " + handle + ".");
+      } else if (kind === "assign") {
+        await api("POST", "/v4/accounts/ships/" + shipId + "/crew/assign", { target_handle: handle });
+        setStatus("Assigned " + handle + " as Crew.");
+      } else if (kind === "revoke") {
+        await api("POST", "/v4/accounts/ships/" + shipId + "/crew/revoke", { target_handle: handle });
+        setStatus("Revoked Crew membership for " + handle + ".");
+      }
+      await refreshCrew(shipId);
+    } catch (err) {
+      setStatus("Crew " + kind + " failed: " + err.message);
     }
-    ships
-}
-#[derive(Serialize)]
-struct InventoryView {
-    ship: Uuid,
-    fence: u64,
-    resources: Vec<InventoryResource>,
-    relations: Vec<ResourceRelation>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InventoryQuery {
-    grant: Uuid,
-}
-fn now() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|x| x.as_secs())
-}
-fn account(extension: Option<Extension<VerifiedAccount>>) -> Result<VerifiedAccount, StatusCode> {
-    let Extension(a) = extension.ok_or(StatusCode::UNAUTHORIZED)?;
-    if now().is_none_or(|n| n >= a.expires) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(a)
-}
-fn status(e: StoreError) -> StatusCode {
-    match e {
-        StoreError::Missing | StoreError::Denied => StatusCode::FORBIDDEN,
-        StoreError::Conflict => StatusCode::CONFLICT,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    }
-}
-fn private<T: Serialize>(data: T) -> Response {
-    ([(header::CACHE_CONTROL, "private, no-store")], Json(data)).into_response()
-}
-async fn ship(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let (ctx, mode) = state
-            .registry
-            .member_operating_mode(a.user)
-            .map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let ships = account_ships(&a, ctx.ship_id());
-        Ok::<_, StatusCode>(ShipView {
-            ship: ctx.ship_id(),
-            active_ship_id: ctx.ship_id(),
-            ships,
-            pilot_id: ctx.user_id(),
-            pilot_kind: ctx.pilot_kind(),
-            role: ctx.role(),
-            mode,
-            membership_revision: ctx.membership_revision(),
-            policy_revision: ctx.policy_revision(),
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-async fn inventory(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Query(q): Query<InventoryQuery>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    if q.grant.is_nil() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let result = tokio::task::spawn_blocking(move || {
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let (resources, relations, fence, ship) = state
-            .registry
-            .visible_inventory_for_member(a.user, &state.catalog(), q.grant, n)
-            .map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(InventoryView {
-            ship,
-            fence,
-            resources,
-            relations,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
+  }
 
-#[derive(Serialize)]
-struct GrantView {
-    id: Uuid,
-    target: Target,
-    capability: Capability,
-    expires: u64,
-}
-#[derive(Serialize)]
-struct GrantsView {
-    ship: Uuid,
-    fence: u64,
-    grants: Vec<GrantView>,
-}
-#[derive(Serialize)]
-struct JobsView {
-    ship: Uuid,
-    fence: u64,
-    jobs: Vec<JobSummary>,
-}
-#[derive(Serialize)]
-struct BootstrapView {
-    #[serde(flatten)]
-    ship: ShipView,
-    fence: u64,
-    grants: Vec<GrantView>,
-}
-async fn bootstrap(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let started = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if started >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let (ctx, mode, grants, fence) = state
-            .registry
-            .member_bootstrap(a.user, started)
-            .map_err(status)?;
-        let ended = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if ended >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let ships = account_ships(&a, ctx.ship_id());
-        Ok::<_, StatusCode>(BootstrapView {
-            ship: ShipView {
-                ship: ctx.ship_id(),
-                active_ship_id: ctx.ship_id(),
-                ships,
-                pilot_id: ctx.user_id(),
-                pilot_kind: ctx.pilot_kind(),
-                role: ctx.role(),
-                mode,
-                membership_revision: ctx.membership_revision(),
-                policy_revision: ctx.policy_revision(),
-            },
-            fence,
-            grants: grants
-                .into_iter()
-                .filter(|g| ended < g.expires)
-                .map(|g| GrantView {
-                    id: g.id,
-                    target: g.target,
-                    capability: g.capability,
-                    expires: g.expires,
-                })
-                .collect(),
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-async fn grants(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let (grants, fence, ship) = state
-            .registry
-            .access_store()
-            .own_grants_for_member(a.user, n)
-            .map_err(status)?;
-        let ended = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if ended >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let grants = grants
-            .into_iter()
-            .filter(|g| ended < g.expires)
-            .map(|g| GrantView {
-                id: g.id,
-                target: g.target,
-                capability: g.capability,
-                expires: g.expires,
-            })
-            .collect();
-        Ok::<_, StatusCode>(GrantsView {
-            ship,
-            fence,
-            grants,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-async fn jobs(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let (jobs, fence) = state
-            .registry
-            .lease_store()
-            .own_jobs(&ctx)
-            .map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(JobsView {
-            ship: ctx.ship_id(),
-            fence,
-            jobs,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-fn asset(content_type: &'static str, body: &'static str) -> Response {
-    ([(header::CONTENT_TYPE,content_type),
-        (header::CACHE_CONTROL,"private, no-store"),
-        (header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
-        (header::X_CONTENT_TYPE_OPTIONS,"nosniff"),
-        (header::REFERRER_POLICY,"same-origin")],body).into_response()
-}
-async fn bridge_page(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
-    account(auth)?;
-    Ok(asset(
-        "text/html; charset=utf-8",
-        include_str!("native_bridge_assets/bridge.html"),
-    ))
-}
-async fn bridge_script(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
-    account(auth)?;
-    Ok(asset(
-        "text/javascript; charset=utf-8",
-        include_str!("native_bridge_assets/bridge.js"),
-    ))
-}
-async fn bridge_style(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
-    account(auth)?;
-    Ok(asset(
-        "text/css; charset=utf-8",
-        include_str!("native_bridge_assets/bridge.css"),
-    ))
-}
+  document.getElementById("btn-crew-invite").addEventListener("click", () => crewAction("invite"));
+  document.getElementById("btn-crew-assign").addEventListener("click", () => crewAction("assign"));
+  document.getElementById("btn-crew-revoke").addEventListener("click", () => crewAction("revoke"));
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkspaceQuery {
-    grant: Uuid,
-    resource: Uuid,
-}
-async fn workspace(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Query(q): Query<WorkspaceQuery>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    if q.grant.is_nil() || q.resource.is_nil() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let result = tokio::task::spawn_blocking(move || {
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let v = state
-            .registry
-            .workspace_for_member(a.user, &state.catalog(), q.grant, q.resource, n)
-            .map_err(status)?;
-        let ended = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if ended >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        if ended >= v.visibility_expires
-            || v.tools
-                .iter()
-                .any(|t| t.valid_until.is_some_and(|e| ended >= e))
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        let observation = state.observations.as_ref().and_then(|hub| {
-            use arcum_infra::v1::{DeviceScope, Telemetry};
-            let server = v.server.as_ref()?;
-            let scope = DeviceScope {
-                ship: v.resource.ship_id.as_u128().try_into().ok()?,
-                resource: v.resource.id.as_u128().try_into().ok()?,
-                device: server.connector?.as_u128().try_into().ok()?,
-                generation: server.generation?.try_into().ok()?,
-            };
-            hub.telemetry_at(ended).latest_sample(scope).ok().flatten()
-        });
-        #[derive(Serialize)]
-        struct View {
-            #[serde(flatten)]
-            workspace: arcum_store::ship_authority::workspace::Workspace,
-            observation: Option<crate::native_observation::Sample>,
-            file_manager: bool,
-            terminal_ready: bool,
-        }
-        let file_manager = state
-            .files
-            .as_ref()
-            .is_some_and(|files| files.runtime.provider().available(&v.resource))
-            && v.tools.iter().any(|t| {
-                crate::native_files::is_file_operation(t.operation)
-                    && matches!(
-                        t.availability,
-                        arcum_store::ship_authority::workspace::Availability::Candidate
-                    )
-            });
-        let terminal_ready = state
-            .terminals
-            .as_ref()
-            .is_some_and(|t| t.runtime.available(&v.resource))
-            && v.tools.iter().any(|t| {
-                t.operation == arcum_domain::typed_read::OperationKind::TerminalOpen
-                    && matches!(
-                        t.availability,
-                        arcum_store::ship_authority::workspace::Availability::Candidate
-                    )
-            });
-        Ok::<_, StatusCode>(View {
-            file_manager,
-            terminal_ready,
-            workspace: v,
-            observation,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-#[derive(Serialize)]
-struct ConnectorTemplatesView {
-    templates: Vec<arcum_domain::connectors::ConnectorTemplate>,
-}
-
-#[derive(Serialize)]
-struct ConnectorItemView {
-    #[serde(flatten)]
-    connector: arcum_domain::connectors::ConnectorRecord,
-    secret: Option<arcum_domain::connectors::SecretMetadata>,
-    tool_count: usize,
-}
-
-#[derive(Serialize)]
-struct ConnectorsListView {
-    ship: Uuid,
-    vault_ready: bool,
-    connectors: Vec<ConnectorItemView>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateConnectorRequest {
-    name: String,
-    template_id: Option<String>,
-    provider: Option<String>,
-    transport: Option<arcum_domain::connectors::ConnectorTransport>,
-    endpoint_url: String,
-    secret_value: Option<String>,
-    secret_label: Option<String>,
-    secret_kind: Option<arcum_domain::connectors::SecretKind>,
-}
-
-#[derive(Serialize)]
-struct ConnectorToolsView {
-    ship: Uuid,
-    connector_id: Uuid,
-    tools: Vec<arcum_domain::connectors::DynamicToolRecord>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateDynamicToolRequest {
-    name: String,
-    kind: arcum_domain::connectors::DynamicToolKind,
-    #[serde(default)]
-    description: String,
-    #[serde(default = "default_tool_schema")]
-    input_schema: serde_json::Value,
-}
-
-fn default_tool_schema() -> serde_json::Value {
-    serde_json::json!({ "type": "object", "properties": {} })
-}
-
-async fn connector_templates(
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let _ = account(auth)?;
-    Ok(private(ConnectorTemplatesView {
-        templates: arcum_domain::connectors::builtin_connector_templates(),
-    }))
-}
-
-async fn list_connectors(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let list = store.list_connectors(&ctx).map_err(status)?;
-        let ids: Vec<Uuid> = list.iter().map(|c| c.id).collect();
-        let counts = store.count_tools_by_connector(&ctx, &ids).map_err(status)?;
-        let mut items = Vec::with_capacity(list.len());
-        for c in list {
-            let secret = match (c.secret_ref_id, state.vault.as_ref()) {
-                (Some(sid), Some(vault)) => vault
-                    .get_secret_metadata(ctx.ship_id(), sid)
-                    .map_err(status)?,
-                _ => None,
-            };
-            let tool_count = counts.get(&c.id).copied().unwrap_or(0);
-            items.push(ConnectorItemView {
-                connector: c,
-                secret,
-                tool_count,
-            });
-        }
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(ConnectorsListView {
-            ship: ctx.ship_id(),
-            vault_ready: state.vault.is_some(),
-            connectors: items,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn create_connector(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<CreateConnectorRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        if ctx.role() != ShipRole::Master {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let current_ent = if let Some(c) = state.commercial.as_ref() {
-            match c.check_inventory_allowance(1) {
-                Ok(ent) => Some(ent),
-                Err(StoreError::Denied) => {
-                    return Ok::<_, StatusCode>((
-                        StatusCode::FORBIDDEN,
-                        serde_json::json!({
-                            "error": "inventory_limit_exceeded",
-                            "message": "Ship inventory limit reached; upgrade subscription plan to add more connectors"
-                        }),
-                    ));
-                }
-                Err(err) => return Err(status(err)),
-            }
-        } else {
-            None
-        };
-
-        let (source, provider, transport, default_secret_kind) =
-            if let Some(tid) = req.template_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                let tpl = arcum_domain::connectors::find_connector_template(tid)
-                    .ok_or(StatusCode::BAD_REQUEST)?;
-                (
-                    arcum_domain::connectors::ConnectorSource::Template {
-                        template_id: tpl.template_id,
-                    },
-                    req.provider
-                        .filter(|p| !p.trim().is_empty())
-                        .unwrap_or(tpl.provider),
-                    req.transport.unwrap_or(tpl.transport),
-                    tpl.required_secret_kind
-                        .unwrap_or(arcum_domain::connectors::SecretKind::ApiKey),
-                )
-            } else {
-                let provider = req
-                    .provider
-                    .filter(|p| !p.trim().is_empty())
-                    .ok_or(StatusCode::BAD_REQUEST)?;
-                let transport = req.transport.ok_or(StatusCode::BAD_REQUEST)?;
-                (
-                    arcum_domain::connectors::ConnectorSource::Custom,
-                    provider,
-                    transport,
-                    arcum_domain::connectors::SecretKind::ApiKey,
-                )
-            };
-
-        let mut secret_meta = None;
-        let mut secret_ref_id = None;
-        if let Some(raw_secret) = req.secret_value.as_deref().filter(|s| !s.is_empty()) {
-            let vault = state
-                .vault
-                .as_ref()
-                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            let label = req
-                .secret_label
-                .filter(|l| !l.trim().is_empty())
-                .unwrap_or_else(|| format!("{} credential", req.name.trim()));
-            let kind = req.secret_kind.unwrap_or(default_secret_kind);
-            let meta = vault
-                .put_secret(ctx.ship_id(), label, kind, raw_secret.as_bytes(), n)
-                .map_err(status)?;
-            secret_ref_id = Some(meta.secret_id);
-            secret_meta = Some(meta);
-        }
-
-        let record = arcum_domain::connectors::ConnectorRecord {
-            id: Uuid::new_v4(),
-            ship_id: ctx.ship_id(),
-            name: req.name.trim().to_string(),
-            source,
-            provider: provider.trim().to_string(),
-            transport,
-            endpoint_url: req.endpoint_url.trim().to_string(),
-            secret_ref_id,
-            enabled: true,
-            created_at: n,
-            updated_at: n,
-        };
-        if record.validate().is_err() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let saved = store.create_connector(&ctx, &record).map_err(status)?;
-        if let (Some(c), Some(ent)) = (state.commercial.as_ref(), current_ent) {
-            let _ = c.set_inventory_used(ent.inventory_used.saturating_add(1), n);
-        }
-        let item = ConnectorItemView {
-            connector: saved,
-            secret: secret_meta,
-            tool_count: 0,
-        };
-        Ok::<_, StatusCode>((
-            StatusCode::CREATED,
-            serde_json::to_value(item).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut r = (result.0, Json(result.1)).into_response();
-    r.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(r)
-}
-
-async fn list_connector_tools(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(connector_id): axum::extract::Path<Uuid>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        if store
-            .get_connector(&ctx, connector_id)
-            .map_err(status)?
-            .is_none()
-        {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let tools = store.list_tools(&ctx, connector_id).map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(ConnectorToolsView {
-            ship: ctx.ship_id(),
-            connector_id,
-            tools,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn create_connector_tool(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(connector_id): axum::extract::Path<Uuid>,
-    Json(req): Json<CreateDynamicToolRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        if ctx.role() != ShipRole::Master {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        if store
-            .get_connector(&ctx, connector_id)
-            .map_err(status)?
-            .is_none()
-        {
-            return Err(StatusCode::NOT_FOUND);
-        }
-        let tool = arcum_domain::connectors::DynamicToolRecord {
-            id: Uuid::new_v4(),
-            ship_id: ctx.ship_id(),
-            connector_id,
-            name: req.name.trim().to_string(),
-            kind: req.kind,
-            description: req.description.trim().to_string(),
-            input_schema: req.input_schema,
-            enabled: true,
-            created_at: n,
-        };
-        if tool.validate().is_err() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let saved = store.register_tool(&ctx, &tool).map_err(status)?;
-        Ok::<_, StatusCode>((
-            StatusCode::CREATED,
-            serde_json::to_value(saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut r = (result.0, Json(result.1)).into_response();
-    r.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(r)
-}
-
-#[derive(Serialize)]
-struct McpDiscoveryView {
-    #[serde(rename = "protocolVersion")]
-    protocol_version: &'static str,
-    #[serde(rename = "serverInfo")]
-    server_info: serde_json::Value,
-    ship_id: Uuid,
-    pilot_id: Uuid,
-    pilot_kind: arcum_domain::ship::PilotKind,
-    role: ShipRole,
-    capabilities: serde_json::Value,
-    connector_count: usize,
-    tool_count: usize,
-}
-
-#[derive(Deserialize)]
-struct JsonRpcRequest {
-    jsonrpc: String,
-    #[serde(default)]
-    id: serde_json::Value,
-    method: String,
-    #[serde(default)]
-    params: serde_json::Value,
-}
-
-#[derive(Serialize)]
-struct ConnectorGrantsView {
-    ship: Uuid,
-    grants: Vec<arcum_domain::connectors::ConnectorPilotGrant>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpsertConnectorGrantRequest {
-    pilot_id: Uuid,
-    connector_id: Uuid,
-    #[serde(default)]
-    allowed_tools: Vec<String>,
-    #[serde(default)]
-    rate_limit_per_min: u32,
-    #[serde(default)]
-    token_limit_monthly: u64,
-    #[serde(default)]
-    spend_limit_cents_monthly: u64,
-    #[serde(default)]
-    expires_at: u64,
-    #[serde(default = "default_true")]
-    active: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Serialize)]
-struct McpLogsView {
-    ship: Uuid,
-    logs: Vec<arcum_domain::connectors::ConnectorInvocationLog>,
-}
-
-fn jsonrpc_ok(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    })
-}
-
-fn jsonrpc_err(
-    id: serde_json::Value,
-    code: i64,
-    message: impl Into<String>,
-    data: Option<serde_json::Value>,
-) -> serde_json::Value {
-    let mut err = serde_json::json!({
-        "code": code,
-        "message": message.into(),
-    });
-    if let Some(d) = data {
-        err["data"] = d;
-    }
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": err,
-    })
-}
-
-fn builtin_ship_mcp_tools() -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "name": "ship/status",
-            "description": "Return active Ship identity, Pilot rank/kind, and connector/vault readiness.",
-            "inputSchema": { "type": "object", "properties": {} },
-            "builtin": true
-        }),
-        serde_json::json!({
-            "name": "ship/connectors",
-            "description": "List enabled connectors registered on the active Ship (non-secret metadata only).",
-            "inputSchema": { "type": "object", "properties": {} },
-            "builtin": true
-        }),
-        serde_json::json!({
-            "name": "ship/entitlements",
-            "description": "Read the active Ship subscription plan, cloud storage/inventory quotas, and executor tier from db-commercial.",
-            "inputSchema": { "type": "object", "properties": {} },
-            "builtin": true
-        }),
-    ]
-}
-
-async fn mcp_discovery(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let conns: Vec<_> = store
-            .list_connectors(&ctx)
-            .map_err(status)?
-            .into_iter()
-            .filter(|c| c.enabled)
-            .collect();
-        let mut dynamic_tools = 0usize;
-        for c in &conns {
-            let tools = store.list_tools(&ctx, c.id).map_err(status)?;
-            dynamic_tools += tools.into_iter().filter(|t| t.enabled).count();
-        }
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(McpDiscoveryView {
-            protocol_version: "2025-03-26",
-            server_info: serde_json::json!({
-                "name": "arcum-terminal-v4-bridge",
-                "version": "4.0.0"
-            }),
-            ship_id: ctx.ship_id(),
-            pilot_id: ctx.user_id(),
-            pilot_kind: ctx.pilot_kind(),
-            role: ctx.role(),
-            capabilities: serde_json::json!({
-                "tools": { "listChanged": true }
-            }),
-            connector_count: conns.len(),
-            tool_count: dynamic_tools + 3,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn mcp_rpc(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<JsonRpcRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let payload = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        if req.jsonrpc != "2.0" {
-            return Ok::<_, StatusCode>(jsonrpc_err(
-                req.id,
-                -32600,
-                "Invalid Request: jsonrpc must be 2.0",
-                None,
-            ));
-        }
-
-        // Separate upstream methods never fall through to local connector execution.
-        if matches!(req.method.as_str(), "amf/status" | "amf/call") {
-            let ship = ctx.ship_id();
-            let pilot = ctx.user_id();
-            if ship.is_nil()
-                || pilot.is_nil()
-                || a.active_ship_id != Some(ship)
-                || !a.ships.contains(&ship)
-                || a.user != pilot
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            return Ok(amf_rpc(
-                state.amf_upstream.as_ref(),
-                a.session_pin.as_ref(),
-                &ship.to_string(),
-                &pilot.to_string(),
-                a.expires,
-                req,
-            ));
-        }
-
-        match req.method.as_str() {
-            "initialize" => Ok(jsonrpc_ok(
-                req.id,
-                serde_json::json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": { "tools": { "listChanged": true } },
-                    "serverInfo": {
-                        "name": "arcum-terminal-v4-bridge",
-                        "version": "4.0.0"
-                    },
-                    "ship_id": ctx.ship_id(),
-                    "pilot_id": ctx.user_id(),
-                    "pilot_kind": ctx.pilot_kind(),
-                    "role": ctx.role()
-                }),
-            )),
-            "ping" => Ok(jsonrpc_ok(req.id, serde_json::json!({}))),
-            "tools/list" => {
-                let mut tools = builtin_ship_mcp_tools();
-                let conns = store.list_connectors(&ctx).map_err(status)?;
-                for c in conns.into_iter().filter(|c| c.enabled) {
-                    let list = store.list_tools(&ctx, c.id).map_err(status)?;
-                    for t in list.into_iter().filter(|t| t.enabled) {
-                        tools.push(serde_json::json!({
-                            "name": format!("{}/{}", c.name, t.name),
-                            "tool_name": t.name,
-                            "connector_id": c.id,
-                            "connector_name": c.name,
-                            "kind": t.kind,
-                            "description": t.description,
-                            "inputSchema": t.input_schema
-                        }));
-                    }
-                }
-                Ok(jsonrpc_ok(req.id, serde_json::json!({ "tools": tools })))
-            }
-            "tools/call" => {
-                let started = std::time::Instant::now();
-                let Some(raw_name) = req.params.get("name").and_then(|v| v.as_str()) else {
-                    return Ok(jsonrpc_err(
-                        req.id,
-                        -32602,
-                        "Invalid params: missing tool name",
-                        None,
-                    ));
-                };
-                let arguments = req
-                    .params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-
-                // Built-in Ship discovery tools
-                if matches!(
-                    raw_name,
-                    "ship/status" | "ship/connectors" | "ship/entitlements"
-                ) {
-                    let structured = match raw_name {
-                        "ship/status" => {
-                            let conns = store.list_connectors(&ctx).map_err(status)?;
-                            serde_json::json!({
-                                "ship_id": ctx.ship_id(),
-                                "pilot_id": ctx.user_id(),
-                                "pilot_kind": ctx.pilot_kind(),
-                                "role": ctx.role(),
-                                "vault_ready": state.vault.is_some(),
-                                "commercial_ready": state.commercial.is_some(),
-                                "connector_count": conns.iter().filter(|c| c.enabled).count()
-                            })
-                        }
-                        "ship/connectors" => {
-                            let conns: Vec<_> = store
-                                .list_connectors(&ctx)
-                                .map_err(status)?
-                                .into_iter()
-                                .filter(|c| c.enabled)
-                                .map(|c| {
-                                    serde_json::json!({
-                                        "id": c.id,
-                                        "name": c.name,
-                                        "provider": c.provider,
-                                        "transport": c.transport,
-                                        "endpoint_url": c.endpoint_url,
-                                        "has_vault_secret": c.secret_ref_id.is_some()
-                                    })
-                                })
-                                .collect();
-                            serde_json::json!({ "ship_id": ctx.ship_id(), "connectors": conns })
-                        }
-                        "ship/entitlements" => {
-                            if let Some(c) = state.commercial.as_ref() {
-                                let ent = c.read_entitlements(&ctx).map_err(status)?;
-                                serde_json::to_value(ent)
-                                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                            } else {
-                                serde_json::json!({ "available": false })
-                            }
-                        }
-                        _ => unreachable!(),
-                    };
-                    let latency_ms = started.elapsed().as_millis() as u64;
-                    let log = arcum_domain::connectors::ConnectorInvocationLog {
-                        id: Uuid::new_v4(),
-                        ship_id: ctx.ship_id(),
-                        pilot_id: ctx.user_id(),
-                        pilot_kind: ctx.pilot_kind(),
-                        connector_id: Uuid::nil(),
-                        tool_name: raw_name.to_string(),
-                        status: "ok".into(),
-                        latency_ms,
-                        request_count: 1,
-                        tokens_used: 0,
-                        spend_cents: 0,
-                        created_at: n,
-                    };
-                    let _ = store.record_invocation_log(&ctx, &log);
-                    let text =
-                        serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_string());
-                    return Ok(jsonrpc_ok(
-                        req.id,
-                        serde_json::json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": structured,
-                            "_meta": {
-                                "metering": {
-                                    "log_id": log.id,
-                                    "request_count": 1,
-                                    "tokens_used": 0,
-                                    "spend_cents": 0,
-                                    "latency_ms": latency_ms
-                                }
-                            }
-                        }),
-                    ));
-                }
-
-                // Dynamic connector tool lookup
-                let req_connector_id = req
-                    .params
-                    .get("connector_id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| Uuid::parse_str(s).ok());
-                let est_tokens = req
-                    .params
-                    .get("estimated_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let est_spend = req
-                    .params
-                    .get("estimated_spend_cents")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-
-                let conns = store.list_connectors(&ctx).map_err(status)?;
-                let mut matched = None;
-                for c in conns.into_iter().filter(|c| c.enabled) {
-                    if let Some(cid) = req_connector_id {
-                        if c.id != cid {
-                            continue;
-                        }
-                    }
-                    let list = store.list_tools(&ctx, c.id).map_err(status)?;
-                    for t in list.into_iter().filter(|t| t.enabled) {
-                        let qualified = format!("{}/{}", c.name, t.name);
-                        if raw_name == qualified || raw_name == t.name {
-                            matched = Some((c.clone(), t));
-                            break;
-                        }
-                    }
-                    if matched.is_some() {
-                        break;
-                    }
-                }
-                let Some((conn, tool)) = matched else {
-                    return Ok(jsonrpc_err(
-                        req.id,
-                        -32602,
-                        format!("Unknown or disabled tool: {raw_name}"),
-                        None,
-                    ));
-                };
-
-                let commercial_limits = if let Some(c) = state.commercial.as_ref() {
-                    c.read_entitlements(&ctx)
-                        .ok()
-                        .map(|e| (e.connector_request_limit_monthly, e.ai_token_limit_monthly))
-                } else {
-                    None
-                };
-
-                match store
-                    .authorize_connector_invocation(
-                        &ctx,
-                        conn.id,
-                        &tool.name,
-                        est_tokens,
-                        est_spend,
-                        commercial_limits,
-                        n,
-                    )
-                    .map_err(status)?
-                {
-                    Ok(()) => {}
-                    Err(denial) => {
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        let log = arcum_domain::connectors::ConnectorInvocationLog {
-                            id: Uuid::new_v4(),
-                            ship_id: ctx.ship_id(),
-                            pilot_id: ctx.user_id(),
-                            pilot_kind: ctx.pilot_kind(),
-                            connector_id: conn.id,
-                            tool_name: tool.name.clone(),
-                            status: denial.status_str().into(),
-                            latency_ms,
-                            request_count: 1,
-                            tokens_used: 0,
-                            spend_cents: 0,
-                            created_at: n,
-                        };
-                        let _ = store.record_invocation_log(&ctx, &log);
-                        let code = match denial {
-                            arcum_domain::connectors::ConnectorGrantDenial::RateLimited => -32029,
-                            arcum_domain::connectors::ConnectorGrantDenial::NoActiveGrant
-                            | arcum_domain::connectors::ConnectorGrantDenial::ToolNotAllowed => {
-                                -32001
-                            }
-                            _ => -32002,
-                        };
-                        return Ok(jsonrpc_err(
-                            req.id,
-                            code,
-                            format!("Invocation blocked: {}", denial.status_str()),
-                            Some(serde_json::json!({
-                                "reason": denial,
-                                "connector_id": conn.id,
-                                "tool_name": tool.name
-                            })),
-                        ));
-                    }
-                }
-
-                // Phase 6: AI Pilot destructive or mutating connector tools require Master approval.
-                let mut ai_authorized_by = None;
-                if ctx.pilot_kind() == PilotKind::AiAgent {
-                    let lower = tool.name.to_ascii_lowercase();
-                    let risky = [
-                        "delete",
-                        "remove",
-                        "destroy",
-                        "drop",
-                        "write",
-                        "update",
-                        "create",
-                        "deploy",
-                        "mutate",
-                        "disable",
-                        "revoke",
-                        "terminate",
-                        "restart",
-                        "stop",
-                        "exec",
-                        "transfer",
-                        "purge",
-                        "kill",
-                    ]
-                    .iter()
-                    .any(|word| lower.contains(word));
-                    if risky {
-                        let approval_id = match req.params.get("approval_id") {
-                            None | Some(serde_json::Value::Null) => None,
-                            Some(v) => match v.as_str().and_then(|x| Uuid::parse_str(x).ok()) {
-                                Some(id) => Some(id),
-                                None => {
-                                    return Ok(jsonrpc_err(
-                                        req.id,
-                                        -32602,
-                                        "Invalid approval_id",
-                                        None,
-                                    ));
-                                }
-                            },
-                        };
-                        let payload = serde_json::json!({
-                            "connector_id": conn.id,
-                            "tool_id": tool.id,
-                            "tool_name": tool.name,
-                            "arguments": arguments,
-                        });
-                        match automation::gate_ai(
-                            &state,
-                            &ctx,
-                            "connector.mutate",
-                            &format!("{}/{}", conn.name, tool.name),
-                            payload,
-                            approval_id,
-                            n,
-                        ) {
-                            Ok(master) => ai_authorized_by = master,
-                            Err(data) => {
-                                return Ok(jsonrpc_err(
-                                    req.id,
-                                    -32003,
-                                    "Master approval required",
-                                    Some(data),
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                // Resolve vaulted secret inside runtime ONLY; never echo or log secret bytes.
-                let mut vault_secret_resolved = false;
-                if let Some(secret_id) = conn.secret_ref_id {
-                    let Some(vault) = state.vault.as_ref() else {
-                        let latency_ms = started.elapsed().as_millis() as u64;
-                        let log = arcum_domain::connectors::ConnectorInvocationLog {
-                            id: Uuid::new_v4(),
-                            ship_id: ctx.ship_id(),
-                            pilot_id: ctx.user_id(),
-                            pilot_kind: ctx.pilot_kind(),
-                            connector_id: conn.id,
-                            tool_name: tool.name.clone(),
-                            status: "error".into(),
-                            latency_ms,
-                            request_count: 1,
-                            tokens_used: 0,
-                            spend_cents: 0,
-                            created_at: n,
-                        };
-                        let _ = store.record_invocation_log(&ctx, &log);
-                        return Ok(jsonrpc_err(
-                            req.id,
-                            -32003,
-                            "Vault unavailable for connector credential resolution",
-                            None,
-                        ));
-                    };
-                    match vault.resolve_secret(ctx.ship_id(), secret_id) {
-                        Ok(secret_bytes) => {
-                            let non_empty = !secret_bytes.is_empty();
-                            drop(secret_bytes);
-                            vault_secret_resolved = non_empty;
-                        }
-                        Err(_) => {
-                            let latency_ms = started.elapsed().as_millis() as u64;
-                            let log = arcum_domain::connectors::ConnectorInvocationLog {
-                                id: Uuid::new_v4(),
-                                ship_id: ctx.ship_id(),
-                                pilot_id: ctx.user_id(),
-                                pilot_kind: ctx.pilot_kind(),
-                                connector_id: conn.id,
-                                tool_name: tool.name.clone(),
-                                status: "error".into(),
-                                latency_ms,
-                                request_count: 1,
-                                tokens_used: 0,
-                                spend_cents: 0,
-                                created_at: n,
-                            };
-                            let _ = store.record_invocation_log(&ctx, &log);
-                            return Ok(jsonrpc_err(
-                                req.id,
-                                -32003,
-                                "Vault secret resolution failed",
-                                None,
-                            ));
-                        }
-                    }
-                }
-
-                let latency_ms = started.elapsed().as_millis() as u64;
-                let log = arcum_domain::connectors::ConnectorInvocationLog {
-                    id: Uuid::new_v4(),
-                    ship_id: ctx.ship_id(),
-                    pilot_id: ctx.user_id(),
-                    pilot_kind: ctx.pilot_kind(),
-                    connector_id: conn.id,
-                    tool_name: tool.name.clone(),
-                    status: "ok".into(),
-                    latency_ms,
-                    request_count: 1,
-                    tokens_used: est_tokens,
-                    spend_cents: est_spend,
-                    created_at: n,
-                };
-                store.record_invocation_log(&ctx, &log).map_err(status)?;
-
-                let structured = serde_json::json!({
-                    "dispatched": true,
-                    "acted_by_pilot_id": ctx.user_id(),
-                    "authorized_by_master_id": ai_authorized_by,
-                    "connector_id": conn.id,
-                    "connector_name": conn.name,
-                    "provider": conn.provider,
-                    "transport": conn.transport,
-                    "endpoint_url": conn.endpoint_url,
-                    "tool_name": tool.name,
-                    "kind": tool.kind,
-                    "vault_secret_resolved": vault_secret_resolved,
-                    "arguments": arguments
-                });
-                let text = format!(
-                    "Dispatched {}/{} via {} (vault_secret_resolved={})",
-                    conn.name, tool.name, conn.provider, vault_secret_resolved
-                );
-                Ok(jsonrpc_ok(
-                    req.id,
-                    serde_json::json!({
-                        "content": [{ "type": "text", "text": text }],
-                        "structuredContent": structured,
-                        "_meta": {
-                            "metering": {
-                                "log_id": log.id,
-                                "request_count": log.request_count,
-                                "tokens_used": log.tokens_used,
-                                "spend_cents": log.spend_cents,
-                                "latency_ms": log.latency_ms
-                            }
-                        }
-                    }),
-                ))
-            }
-            _ => Ok(jsonrpc_err(
-                req.id,
-                -32601,
-                format!("Method not found: {}", req.method),
-                None,
-            )),
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(payload))
-}
-
-async fn list_connector_grants(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let grants = store.list_pilot_grants(&ctx).map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(ConnectorGrantsView {
-            ship: ctx.ship_id(),
-            grants,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn upsert_connector_grant(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<UpsertConnectorGrantRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        if ctx.role() != ShipRole::Master {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let cleaned_tools: Vec<String> = req
-            .allowed_tools
-            .into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-        let grant = arcum_domain::connectors::ConnectorPilotGrant {
-            id: Uuid::new_v4(),
-            ship_id: ctx.ship_id(),
-            pilot_id: req.pilot_id,
-            connector_id: req.connector_id,
-            allowed_tools: cleaned_tools,
-            rate_limit_per_min: req.rate_limit_per_min,
-            token_limit_monthly: req.token_limit_monthly,
-            spend_limit_cents_monthly: req.spend_limit_cents_monthly,
-            expires_at: req.expires_at,
-            active: req.active,
-            created_at: n,
-            updated_at: n,
-        };
-        if grant.validate().is_err() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        let saved = store.upsert_pilot_grant(&ctx, &grant).map_err(status)?;
-        Ok::<_, StatusCode>((
-            StatusCode::CREATED,
-            serde_json::to_value(saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut r = (result.0, Json(result.1)).into_response();
-    r.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(r)
-}
-
-async fn list_mcp_logs(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let store = state
-            .connectors
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let logs = store.list_invocation_logs(&ctx, 0).map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(McpLogsView {
-            ship: ctx.ship_id(),
-            logs,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn entitlements(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let c = state
-            .commercial
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let ent = c.read_entitlements(&ctx).map_err(status)?;
-        // Revalidate membership after crossing the distinct commercial RACK.
-        if state.registry.select_member(a.user).map_err(status)? != ctx {
-            return Err(StatusCode::CONFLICT);
-        }
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(ent)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-#[derive(Serialize)]
-struct OrdersView {
-    ship: Uuid,
-    orders: Vec<arcum_store::commercial::ship::orders::OrderSummary>,
-}
-async fn orders(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let c = state
-            .commercial
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let orders = c.own_orders(&ctx).map_err(status)?;
-        // Revalidate membership after crossing the distinct commercial RACK.
-        if state.registry.select_member(a.user).map_err(status)? != ctx {
-            return Err(StatusCode::CONFLICT);
-        }
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(OrdersView {
-            ship: ctx.ship_id(),
-            orders,
-        })
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InstallTokenRequest {
-    resource: Option<Uuid>,
-    read: bool,
-    write: bool,
-    expires_at: u64,
-}
-async fn install_token(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<InstallTokenRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let (store, origin) = s
-        .install_tokens
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
-        || origins.next().is_some()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let store = store.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let ctx = s.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        if q.resource.is_none() {
-            if let Some(c) = s.commercial.as_ref() {
-                if let Err(err) = c.check_inventory_allowance(1) {
-                    if matches!(err, StoreError::Denied) {
-                        return Ok::<_, StatusCode>((
-                            StatusCode::FORBIDDEN,
-                            serde_json::json!({
-                                "error": "inventory_limit_exceeded",
-                                "message": "Ship inventory limit reached; upgrade subscription plan to enroll more resources"
-                            }),
-                        ));
-                    }
-                    return Err(status(err));
-                }
-            }
-        }
-        let token = store
-            .issue_install(&ctx, q.resource, q.read, q.write, q.expires_at, n)
-            .map_err(status)?;
-        Ok::<_, StatusCode>((
-            StatusCode::OK,
-            serde_json::json!({"token":token,"expires_at":q.expires_at}),
-        ))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut r = (result.0, Json(result.1)).into_response();
-    r.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(r)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Phase8TokenRequest {
-    expected_ship: Option<Uuid>,
-    count: u16,
-    expires_at: u64,
-}
-async fn phase8_install_token(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<Phase8TokenRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let (store, origin) = s
-        .install_tokens
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
-        || origins.next().is_some()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let store = store.clone();
-    let result=tokio::task::spawn_blocking(move||{
-        let ctx=s.registry.select_member(a.user).map_err(status)?;
-        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n>=a.expires{return Err(StatusCode::UNAUTHORIZED);}
-        if q.expected_ship.is_some_and(|id|id!=ctx.ship_id()){return Err(StatusCode::CONFLICT);}
-        if !arcum_store::ship_authority::enrollment::phase8_token_bounds(q.count,q.expires_at,n){
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        if let Some(c)=s.commercial.as_ref(){c.check_inventory_allowance(u32::from(q.count)).map_err(status)?;}
-        let token=store.issue_phase8_install(&ctx,q.count,q.expires_at,n).map_err(status)?;
-        Ok::<_,StatusCode>(serde_json::json!({"token":token,"count":q.count,"expires_at":q.expires_at,"initial_permissions":"read-only"}))
-    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut response = Json(result).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(response)
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Phase8RenewRequest{
-    expected_ship:Uuid,
-    resource:Uuid,
-    generation:Uuid,
-    expires_at:u64,
-}
-async fn phase8_renew_token(
-    State(s):State<Arc<NativeBridge>>,
-    auth:Option<Extension<VerifiedAccount>>,
-    headers:HeaderMap,
-    Json(q):Json<Phase8RenewRequest>,
-)->Result<Response,StatusCode>{
-    let a=account(auth)?;
-    let (store,origin)=s.install_tokens.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut origins=headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v|v.to_str().ok())!=Some(origin.as_str())||origins.next().is_some(){return Err(StatusCode::FORBIDDEN);}
-    let store=store.clone();
-    let result=tokio::task::spawn_blocking(move||{
-        let ctx=s.registry.select_member(a.user).map_err(status)?;
-        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n>=a.expires || a.active_ship_id!=Some(ctx.ship_id()) || !a.ships.contains(&ctx.ship_id()){
-            return Err(StatusCode::FORBIDDEN);
-        }
-        if q.expected_ship!=ctx.ship_id(){return Err(StatusCode::CONFLICT);}
-        let token=store.issue_phase8_renewal(&ctx,q.resource,q.generation,q.expires_at,n).map_err(status)?;
-        Ok::<_,StatusCode>(serde_json::json!({"token":token,"count":1,"expires_at":q.expires_at,"initial_permissions":"read-only","renewal":true}))
-    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut response=Json(result).into_response();
-    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
-    Ok(response)
-}
-
-async fn phase8_identity_view(
-    State(s):State<Arc<NativeBridge>>,
-    auth:Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(resource):axum::extract::Path<Uuid>,
-)->Result<Response,StatusCode>{
-    let a=account(auth)?;
-    let store=s.install_tokens.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?.0.clone();
-    let view=tokio::task::spawn_blocking(move||{
-        let ctx=s.registry.select_member(a.user).map_err(status)?;
-        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n>=a.expires || a.active_ship_id!=Some(ctx.ship_id()) || !a.ships.contains(&ctx.ship_id()) {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        store.phase8_identity_view(&ctx,resource,n).map_err(status)
-    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut response=Json(view).into_response();
-    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
-    Ok(response)
-}
-
-// The Master reads only recent audit metadata for the current Ship.
-// Signed self-reported evidence is not independent workload closure or
-// authority. Never expose raw signatures or secret-bearing payloads.
-async fn phase8_agent_audit_view(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a=account(auth)?;
-    let view=tokio::task::spawn_blocking(move || {
-        let ctx=s.registry.select_member(a.user).map_err(status)?;
-        if now().is_none_or(|n| n>=a.expires)
-            || a.active_ship_id!=Some(ctx.ship_id()) || !a.ships.contains(&ctx.ship_id())
-            || ctx.role()!=ShipRole::Master
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let events=s.registry.list_agent_audit(&ctx).map_err(status)?;
-        let current=s.registry.select_member(a.user).map_err(status)?;
-        if now().is_none_or(|n| n>=a.expires) || current!=ctx {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let visible: Vec<_>=events.into_iter().map(|e|serde_json::json!({
-            "id":e.id,"resource":e.resource,"connector":e.connector,
-            "generation":e.generation,"observed_at":e.observed_at,"kind":e.kind,"code":e.code
-        })).collect();
-        Ok::<_,StatusCode>(serde_json::json!({"ship":ctx.ship_id(),"events":visible,
-            "source":"signed_device_self_report","closure_authority":false}))
-    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
-    let mut response=Json(view).into_response();
-    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
-    Ok(response)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Phase8RevokeRequest {
-    resource: Uuid,
-    generation: Uuid,
-    request: Uuid,
-}
-async fn phase8_revoke(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<Phase8RevokeRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let (store, origin) = s
-        .install_tokens
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
-        || origins.next().is_some()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || {
-        let ctx = s.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        store
-            .revoke_phase8_install(&ctx, q.resource, q.generation, q.request, n)
-            .map_err(status)?;
-        Ok::<_, StatusCode>(())
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-async fn file_script(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
-    account(auth)?;
-    Ok(asset(
-        "text/javascript; charset=utf-8",
-        include_str!("native_bridge_assets/server-files.js"),
-    ))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileBody {
-    resource: Uuid,
-    visibility: Uuid,
-    tool: Uuid,
-    grant: Uuid,
-    operation: arcum_domain::typed_read::ReadRequest,
-    #[serde(default)]
-    payload: Vec<u8>,
-}
-fn same_file_origin(headers: &HeaderMap, expected: &str) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    origins
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|got| crate::native_runtime::origin_allowed(got, expected))
-        && origins.next().is_none()
-}
-
-fn file_device(
-    workspace: &arcum_store::ship_authority::workspace::Workspace,
-) -> Option<(Uuid, u64)> {
-    let server = workspace.server.as_ref()?;
-    Some((server.connector?, server.generation?))
-}
-
-fn file_tool_version(
-    workspace: &arcum_store::ship_authority::workspace::Workspace,
-    request: &FileBody,
-    checked: u64,
-) -> Option<u64> {
-    use arcum_store::ship_authority::workspace::Availability;
-    if checked >= workspace.visibility_expires
-        || workspace
-            .server
-            .as_ref()
-            .and_then(|server| server.expires_at)
-            .is_some_and(|expires| checked >= expires)
-    {
-        return None;
-    }
-    workspace.tools.iter().find_map(|tool| {
-        (tool.id == request.tool
-            && tool.operation == request.operation.kind()
-            && tool.grants.contains(&request.grant)
-            && matches!(tool.availability, Availability::Candidate)
-            && tool.valid_until.is_some_and(|expires| checked < expires))
-        .then_some(tool.version)
-    })
-}
-
-struct FileAuthorization {
-    context: ShipContext,
-    workspace: Workspace,
-    device: (Uuid, u64),
-    tool_version: u64,
-}
-
-fn authorize_file(
-    bridge: &NativeBridge,
-    account: VerifiedAccount,
-    request: &FileBody,
-    unavailable: StatusCode,
-) -> Result<FileAuthorization, StatusCode> {
-    let started = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if started >= account.expires {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let (context, workspace) = bridge
-        .registry
-        .workspace_with_member(
-            account.user,
-            &bridge.catalog(),
-            request.visibility,
-            request.resource,
-            started,
-        )
-        .map_err(status)?;
-    let checked = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if checked >= account.expires {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let tool_version = file_tool_version(&workspace, request, checked).ok_or(unavailable)?;
-    let device = file_device(&workspace).ok_or(unavailable)?;
-    Ok(FileAuthorization {
-        context,
-        workspace,
-        device,
-        tool_version,
-    })
-}
-
-impl FileAuthorization {
-    fn matches(&self, other: &Self) -> bool {
-        self.context == other.context
-            && self.workspace.resource == other.workspace.resource
-            && self.device == other.device
-            && self.tool_version == other.tool_version
-    }
-}
-
-fn run_file(
-    bridge: &NativeBridge,
-    account: VerifiedAccount,
-    request: &FileBody,
-    before: &FileAuthorization,
-) -> Result<crate::native_files::CompletedFile, StatusCode> {
-    let runtime = bridge
-        .files
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let output = crate::native_files::execute_with_job(
-        runtime.runtime.provider().as_ref(),
-        &bridge.registry,
-        &bridge.catalog(),
-        &before.context,
-        crate::native_files::Request {
-            resource: &before.workspace.resource,
-            tool: request.tool,
-            grant: request.grant,
-            operation: &request.operation,
-            payload: &request.payload,
-            account_expires: account.expires,
-            visibility_expires: before.workspace.visibility_expires,
-        },
-    )
-    .map_err(|error| match error {
-        crate::native_delivery::DeliveryError::Claim(error) => status(error),
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
-    // A completed native operation does not authorize disclosure by itself.
-    let after = authorize_file(bridge, account, request, StatusCode::CONFLICT)?;
-    if !before.matches(&after) {
-        return Err(StatusCode::CONFLICT);
-    }
-    Ok(output)
-}
-
-fn admit_file_worker(
-    bridge: &NativeBridge,
-    headers: &HeaderMap,
-) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
-    let mount = bridge
-        .files
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(headers, &mount.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Arc::clone(&mount.slots)
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-}
-
-async fn files(
-    State(bridge): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(request): Json<FileBody>,
-) -> Result<Response, StatusCode> {
-    let account = account(auth)?;
-    let permit = admit_file_worker(&bridge, &headers)?;
-    let completed = tokio::task::spawn_blocking(move || {
-        // Keep the slot until native processing ends, even if HTTP disconnects.
-        let _permit = permit;
-        let before = authorize_file(&bridge, account.clone(), &request, StatusCode::FORBIDDEN)?;
-        run_file(&bridge, account.clone(), &request, &before)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(serde_json::json!({"bytes":completed.bytes})))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CopyFileBody {
-    source: CopyEndpoint,
-    destination: CopyEndpoint,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CopyEndpoint {
-    resource: Uuid,
-    visibility: Uuid,
-    tool: Uuid,
-    grant: Uuid,
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileGrant {
-    tool: Uuid,
-    grant: Uuid,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MoveFileBody {
-    source: CopyEndpoint,
-    destination: CopyEndpoint,
-    stat: FileGrant,
-    remove: FileGrant,
-}
-
-#[derive(Deserialize)]
-struct MoveSourceStat {
-    identity: [u8; 32],
-    size_bytes: u64,
-}
-
-impl CopyEndpoint {
-    fn request(&self, operation: ReadRequest, payload: Vec<u8>) -> FileBody {
-        FileBody {
-            resource: self.resource,
-            visibility: self.visibility,
-            tool: self.tool,
-            grant: self.grant,
-            operation,
-            payload,
-        }
-    }
-
-    fn request_with_grant(&self, grant: FileGrant, operation: ReadRequest) -> FileBody {
-        let mut request = self.request(operation, Vec::new());
-        request.tool = grant.tool;
-        request.grant = grant.grant;
-        request
-    }
-}
-
-async fn copy_file(
-    State(bridge): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(request): Json<CopyFileBody>,
-) -> Result<Response, StatusCode> {
-    transfer_file(bridge, account(auth)?, headers, request, None).await
-}
-
-async fn move_resource_file(
-    State(bridge): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(request): Json<MoveFileBody>,
-) -> Result<Response, StatusCode> {
-    transfer_file(
-        bridge,
-        account(auth)?,
-        headers,
-        CopyFileBody {
-            source: request.source,
-            destination: request.destination,
-        },
-        Some((request.stat, request.remove)),
-    )
-    .await
-}
-
-// Separate the destination recheck from source dispatch so a failed
-// recheck cannot accidentally become an unconfirmed removal attempt.
-fn remove_after_destination_recheck<T>(
-    recheck: impl FnOnce() -> Result<(), StatusCode>,
-    remove: impl FnOnce() -> Option<T>,
-) -> Result<Option<T>, StatusCode> {
-    recheck()?;
-    Ok(remove())
-}
-
-#[cfg(test)]
-#[test]
-fn move_removal_requires_fresh_destination_before_dispatch() {
-    for status in [
-        StatusCode::UNAUTHORIZED,
-        StatusCode::FORBIDDEN,
-        StatusCode::CONFLICT,
-        StatusCode::SERVICE_UNAVAILABLE,
-    ] {
-        assert_eq!(
-            remove_after_destination_recheck(
-                || Err(status),
-                || -> Option<()> { panic!("source removal dispatched after destination denial") }
-            ),
-            Err(status)
-        );
-    }
-    let checked = std::cell::Cell::new(false);
-    assert_eq!(
-        remove_after_destination_recheck(
-            || {
-                checked.set(true);
-                Ok(())
-            },
-            || {
-                assert!(checked.get());
-                Some(7)
-            },
-        ),
-        Ok(Some(7))
-    );
-    assert_eq!(
-        remove_after_destination_recheck(|| Ok(()), || None::<()>),
-        Ok(None)
-    );
-}
-
-async fn transfer_file(
-    bridge: Arc<NativeBridge>,
-    account: VerifiedAccount,
-    headers: HeaderMap,
-    request: CopyFileBody,
-    move_grants: Option<(FileGrant, FileGrant)>,
-) -> Result<Response, StatusCode> {
-    let permit = admit_file_worker(&bridge, &headers)?;
-    if request.source.resource == request.destination.resource {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let response = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let source = request.source.request(
-            ReadRequest::FileRead {
-                path: request.source.path.clone(),
-                offset: 0,
-                length: MAX_FILE_CREATE + 1,
-            },
-            Vec::new(),
-        );
-        let create = |payload: Vec<u8>| {
-            request.destination.request(
-                ReadRequest::FileCreate {
-                    path: request.destination.path.clone(),
-                    length: payload.len() as u32,
-                    content_digest: operation_digest(&payload),
-                },
-                payload,
-            )
-        };
-        let empty = create(Vec::new());
-        for request in [&source, &empty] {
-            request
-                .operation
-                .validate_payload(&request.payload)
-                .map_err(|_| StatusCode::BAD_REQUEST)?;
-        }
-        let destination_before =
-            authorize_file(&bridge, account.clone(), &empty, StatusCode::FORBIDDEN)?;
-        let source_before =
-            authorize_file(&bridge, account.clone(), &source, StatusCode::FORBIDDEN)?;
-        if source_before.context != destination_before.context {
-            return Err(StatusCode::CONFLICT);
-        }
-
-        let removal = if let Some((stat_grant, remove_grant)) = move_grants {
-            let stat = request.source.request_with_grant(
-                stat_grant,
-                ReadRequest::FileStat {
-                    path: request.source.path.clone(),
-                },
-            );
-            let stat_before =
-                authorize_file(&bridge, account.clone(), &stat, StatusCode::FORBIDDEN)?;
-            if stat_before.context != source_before.context
-                || stat_before.device != source_before.device
-                || stat_before.workspace.resource != source_before.workspace.resource
-            {
-                return Err(StatusCode::CONFLICT);
-            }
-            let stat = run_file(&bridge, account.clone(), &stat, &stat_before)?;
-            let snapshot: MoveSourceStat =
-                serde_json::from_slice(&stat.bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if snapshot.identity == [0; 32] {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            if snapshot.size_bytes > u64::from(MAX_FILE_CREATE) {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            let remove = request.source.request_with_grant(
-                remove_grant,
-                ReadRequest::FileRemove {
-                    path: request.source.path.clone(),
-                    expected_digest: operation_digest(&[]),
-                    expected_identity: Some(snapshot.identity),
-                },
-            );
-            let remove_before =
-                authorize_file(&bridge, account.clone(), &remove, StatusCode::FORBIDDEN)?;
-            if remove_before.context != source_before.context
-                || remove_before.device != source_before.device
-                || remove_before.workspace.resource != source_before.workspace.resource
-            {
-                return Err(StatusCode::CONFLICT);
-            }
-            Some((remove, remove_before, snapshot))
-        } else {
-            None
-        };
-
-        let read = run_file(&bridge, account.clone(), &source, &source_before)?;
-        if read.bytes.len() > MAX_FILE_CREATE as usize {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        if removal
-            .as_ref()
-            .is_some_and(|(_, _, snapshot)| snapshot.size_bytes != read.bytes.len() as u64)
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        let destination = create(read.bytes);
-        let destination_current = authorize_file(
-            &bridge,
-            account.clone(),
-            &destination,
-            StatusCode::FORBIDDEN,
-        )?;
-        if !destination_before.matches(&destination_current) {
-            return Err(StatusCode::CONFLICT);
-        }
-        let written = run_file(&bridge, account.clone(), &destination, &destination_current)?;
-        let mut response = serde_json::json!({
-            "copied_bytes": destination.payload.len(),
-            "source_job": read.job,
-            "destination_job": written.job,
-        });
-        if let Some((mut removal, original, snapshot)) = removal {
-            removal.operation = ReadRequest::FileRemove {
-                path: request.source.path,
-                expected_digest: operation_digest(&destination.payload),
-                expected_identity: Some(snapshot.identity),
-            };
-            let current = authorize_file(&bridge, account.clone(), &removal, StatusCode::FORBIDDEN);
-            let removed = match current {
-                Ok(current) if original.matches(&current) => {
-                    // Source authorization may have taken long enough for the
-                    // destination binding or grant to change. Refuse removal
-                    // before dispatch if that authority no longer matches.
-                    remove_after_destination_recheck(
-                        || {
-                            let guard = authorize_file(
-                                &bridge,
-                                account.clone(),
-                                &destination,
-                                StatusCode::CONFLICT,
-                            )?;
-                            if !destination_current.matches(&guard) {
-                                return Err(StatusCode::CONFLICT);
-                            }
-                            Ok(())
-                        },
-                        || run_file(&bridge, account.clone(), &removal, &current).ok(),
-                    )?
-                }
-                _ => None,
-            };
-            let destination_after =
-                authorize_file(&bridge, account.clone(), &destination, StatusCode::CONFLICT)?;
-            if !destination_current.matches(&destination_after) {
-                return Err(StatusCode::CONFLICT);
-            }
-            response["source_removal"] = serde_json::json!(if removed.is_some() {
-                "confirmed"
-            } else {
-                "unconfirmed"
-            });
-            if let Some(completed) = removed {
-                response["removal_job"] = serde_json::json!(completed.job);
-            }
-        }
-        Ok::<_, StatusCode>(response)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(response))
-}
-
-#[cfg(test)]
-#[test]
-fn file_runtime_origin_is_exact_and_single() {
-    use axum::http::HeaderValue;
-    let expected = "https://lab.example:8443";
-    assert!(crate::native_runtime::valid_origin(expected));
-    let mut hs = HeaderMap::new();
-    assert!(!same_file_origin(&hs, expected));
-    hs.insert(header::ORIGIN, HeaderValue::from_static("null"));
-    assert!(!same_file_origin(&hs, expected));
-    hs.insert(
-        header::ORIGIN,
-        HeaderValue::from_static("https://other.example:8443"),
-    );
-    assert!(!same_file_origin(&hs, expected));
-    hs.insert(
-        header::ORIGIN,
-        HeaderValue::from_static("https://lab.example:8443"),
-    );
-    assert!(same_file_origin(&hs, expected));
-    hs.append(
-        header::ORIGIN,
-        HeaderValue::from_static("https://lab.example:8443"),
-    );
-    assert!(!same_file_origin(&hs, expected));
-}
-
-#[cfg(test)]
-#[test]
-fn file_output_requires_current_exact_tool_and_device() {
-    use arcum_domain::{
-        execution_authority::Capability,
-        inventory::{InventoryResource, ResourceType},
-        typed_read::{ReadKind, ReadRequest},
-    };
-    use arcum_store::ship_authority::{
-        server::ServerView,
-        workspace::{Availability, ToolView, Workspace},
-    };
-
-    let mut request = FileBody {
-        resource: Uuid::new_v4(),
-        visibility: Uuid::new_v4(),
-        tool: Uuid::new_v4(),
-        grant: Uuid::new_v4(),
-        operation: ReadRequest::DirectoryList {
-            path: None,
-            max_entries: 8,
-        },
-        payload: Vec::new(),
-    };
-    let connector = Uuid::new_v4();
-    let mut view = Workspace {
-        resource: InventoryResource {
-            id: request.resource,
-            ship_id: Uuid::new_v4(),
-            resource_type: ResourceType {
-                id: "server".into(),
-                version: 1,
-            },
-            name: "fixture".into(),
-            revision: 1,
-        },
-        fence: 4,
-        origin: "brought_in",
-        mode: "ready",
-        visibility_expires: 200,
-        tools: vec![ToolView {
-            id: request.tool,
-            version: 2,
-            operation: ReadKind::DirectoryList,
-            capability: Capability::FilesRead,
-            grants: vec![request.grant],
-            availability: Availability::Candidate,
-            valid_until: Some(190),
-        }],
-        server: Some(ServerView {
-            enrollment: "enrolled",
-            binding: "bound",
-            generation: Some(7),
-            connector: Some(connector),
-            expires_at: Some(210),
-            capabilities: Vec::new(),
-            details: None,
-            signal: "fixture",
-        }),
-    };
-    assert_eq!(file_device(&view), Some((connector, 7)));
-    assert_eq!(file_tool_version(&view, &request, 189), Some(2));
-    assert_eq!(file_tool_version(&view, &request, 190), None);
-    request.operation = ReadRequest::FileStat {
-        path: "fixture".into(),
-    };
-    assert_eq!(file_tool_version(&view, &request, 189), None);
-    request.operation = ReadRequest::DirectoryList {
-        path: None,
-        max_entries: 8,
-    };
-    view.server.as_mut().unwrap().expires_at = Some(189);
-    assert_eq!(file_tool_version(&view, &request, 189), None);
-    view.server.as_mut().unwrap().connector = Some(Uuid::new_v4());
-    assert_ne!(file_device(&view), Some((connector, 7)));
-}
-
-// Bounded browser sessions; only trusted runtime composition can mount them.
-const TERMINAL_SLOTS: usize = 8;
-struct TerminalEntry {
-    owner: Uuid,
-    account_expires: u64,
-    session_pin: [u8; 32],
-    expires: u64,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-    session: std::sync::Mutex<crate::native_terminal::Session>,
-    _slot: tokio::sync::OwnedSemaphorePermit,
-}
-struct TerminalAccess {
-    runtime: Arc<dyn crate::native_terminal::TerminalRuntime>,
-    origin: String,
-    slots: Arc<tokio::sync::Semaphore>,
-    sessions: std::sync::Mutex<std::collections::HashMap<Uuid, Arc<TerminalEntry>>>,
-}
-// Detach exactly the entry that was just authenticated. A concurrent close
-// or expiry may have removed it already; never take a different entry.
-fn detach_exact<T>(
-    entries: &std::sync::Mutex<std::collections::HashMap<Uuid, Arc<T>>>,
-    id: Uuid,
-    expected: &Arc<T>,
-) -> Option<Arc<T>> {
-    let mut entries = entries.lock().ok()?;
-    if !entries
-        .get(&id)
-        .is_some_and(|entry| Arc::ptr_eq(entry, expected))
-    {
-        return None;
-    }
-    entries.remove(&id)
-}
-
-// ---- Phase 5: Radio (Timeline, Chats, Inbox) & Content-Addressed Cloud Blobs ----
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RadioTimelineQuery {
-    scope: Option<arcum_domain::radio::RadioScope>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateRadioPostRequest {
-    #[serde(default)]
-    scope: arcum_domain::radio::RadioScope,
-    body: String,
-    #[serde(default)]
-    attachment_blob_ids: Vec<Uuid>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RadioChatsQuery {
-    channel: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateRadioChatRequest {
-    #[serde(default)]
-    channel: String,
-    body: String,
-    #[serde(default)]
-    attachment_blob_ids: Vec<Uuid>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateRadioInboxRequest {
-    recipient_pilot_id: Option<Uuid>,
-    #[serde(default)]
-    kind: arcum_domain::radio::InboxItemKind,
-    subject: String,
-    body: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateBlobRequest {
-    filename: String,
-    #[serde(default = "default_blob_content_type")]
-    content_type: String,
-    #[serde(default)]
-    content_base64: Option<String>,
-    #[serde(default)]
-    text: Option<String>,
-}
-
-fn default_blob_content_type() -> String {
-    "application/octet-stream".to_string()
-}
-
-fn decode_base64_std(input: &str) -> Result<Vec<u8>, ()> {
-    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if cleaned.len() % 4 != 0 {
-        return Err(());
-    }
-    let val = |b: u8| -> Result<u8, ()> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(()),
-        }
-    };
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
-        let is_last = (idx + 1) * 4 == cleaned.len();
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(());
-            }
-            out.push((a << 2) | (b >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                return Err(());
-            }
-            let c = val(chunk[2])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c = val(chunk[2])?;
-            let d = val(chunk[3])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
-}
-
-fn radio_json_response(code: StatusCode, body: serde_json::Value) -> Response {
-    (code, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
-}
-
-async fn list_radio_timeline(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Query(query): Query<RadioTimelineQuery>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state
-            .radio
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let posts = radio.list_posts(query.scope).map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(serde_json::json!({
-            "ship": ctx.ship_id(),
-            "pilot_id": ctx.user_id(),
-            "posts": posts,
-        }))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn create_radio_timeline_post(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<CreateRadioPostRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let post = arcum_domain::radio::RadioPost {
-            id: Uuid::new_v4(),
-            ship_id: ctx.ship_id(),
-            author_pilot_id: ctx.user_id(),
-            author_kind: ctx.pilot_kind(),
-            scope: req.scope,
-            body: req.body.trim().to_string(),
-            attachment_blob_ids: req.attachment_blob_ids,
-            created_at: n,
-        };
-        match radio.create_post(post) {
-            Ok(saved) => Ok(radio_json_response(
-                StatusCode::CREATED,
-                serde_json::to_value(saved).unwrap_or_else(|_| serde_json::json!({})),
-            )),
-            Err(StoreError::Missing) => Ok(radio_json_response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "attachment_not_found", "message": "One or more attachment blob IDs do not exist on this Ship." }),
-            )),
-            Err(StoreError::Denied) => Ok(radio_json_response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "invalid_post", "message": "Post body is empty, too long, or invalid." }),
-            )),
-            Err(e) => Err(status(e)),
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(result)
-}
-
-async fn list_radio_chats(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Query(query): Query<RadioChatsQuery>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let channel = query
-            .channel
-            .as_deref()
-            .map(arcum_domain::radio::normalize_channel);
-        let messages = radio
-            .list_chat_messages(channel.as_deref())
-            .map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(serde_json::json!({
-            "ship": ctx.ship_id(),
-            "channel": channel.unwrap_or_else(|| arcum_domain::radio::DEFAULT_CHAT_CHANNEL.to_string()),
-            "messages": messages,
-        }))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn create_radio_chat_message(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<CreateRadioChatRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let msg = arcum_domain::radio::RadioChatMessage {
-            id: Uuid::new_v4(),
-            ship_id: ctx.ship_id(),
-            channel: arcum_domain::radio::normalize_channel(&req.channel),
-            sender_pilot_id: ctx.user_id(),
-            sender_kind: ctx.pilot_kind(),
-            body: req.body.trim().to_string(),
-            attachment_blob_ids: req.attachment_blob_ids,
-            created_at: n,
-        };
-        match radio.create_chat_message(msg) {
-            Ok(saved) => Ok(radio_json_response(
-                StatusCode::CREATED,
-                serde_json::to_value(saved).unwrap_or_else(|_| serde_json::json!({})),
-            )),
-            Err(StoreError::Missing) => Ok(radio_json_response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "attachment_not_found", "message": "One or more attachment blob IDs do not exist on this Ship." }),
-            )),
-            Err(StoreError::Denied) => Ok(radio_json_response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "invalid_chat", "message": "Channel or message body is invalid." }),
-            )),
-            Err(e) => Err(status(e)),
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(result)
-}
-
-async fn list_radio_inbox(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state
-            .radio
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let items = radio.list_inbox_items(ctx.user_id()).map_err(status)?;
-        let unread_count = items.iter().filter(|i| !i.read).count();
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(serde_json::json!({
-            "ship": ctx.ship_id(),
-            "pilot_id": ctx.user_id(),
-            "unread_count": unread_count,
-            "items": items,
-        }))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn create_radio_inbox_item(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<CreateRadioInboxRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let recipient = req.recipient_pilot_id.unwrap_or_else(|| ctx.user_id());
-        // Bind recipients to a currently enrolled member of this Ship.
-        if state.registry.select_member(recipient).is_err() {
-            return Ok(radio_json_response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "recipient_not_on_ship", "message": "The recipient is not a member of this Ship." }),
-            ));
-        }
-        let item = arcum_domain::radio::RadioInboxItem {
-            id: Uuid::new_v4(),
-            recipient_pilot_id: recipient,
-            ship_id: ctx.ship_id(),
-            kind: req.kind,
-            sender_pilot_id: ctx.user_id(),
-            subject: req.subject.trim().to_string(),
-            body: req.body.trim().to_string(),
-            read: false,
-            created_at: n,
-        };
-        match radio.create_inbox_item(item) {
-            Ok(saved) => Ok(radio_json_response(
-                StatusCode::CREATED,
-                serde_json::to_value(saved).unwrap_or_else(|_| serde_json::json!({})),
-            )),
-            Err(StoreError::Denied) => Ok(radio_json_response(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "invalid_inbox_item", "message": "Subject, body, or recipient is invalid." }),
-            )),
-            Err(e) => Err(status(e)),
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(result)
-}
-
-async fn mark_radio_inbox_read(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(id): axum::extract::Path<Uuid>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state
-            .radio
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        match radio.mark_inbox_read(id, ctx.user_id()) {
-            Ok(saved) => Ok(radio_json_response(
-                StatusCode::OK,
-                serde_json::to_value(saved).unwrap_or_else(|_| serde_json::json!({})),
-            )),
-            Err(StoreError::Missing) => Err(StatusCode::NOT_FOUND),
-            Err(StoreError::Denied) => Err(StatusCode::FORBIDDEN),
-            Err(e) => Err(status(e)),
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(result)
-}
-
-async fn list_ship_blobs(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let blobs = radio.list_blobs().map_err(status)?;
-        let entitlements = state
-            .commercial
-            .as_ref()
-            .and_then(|c| c.get_entitlements().ok().flatten());
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        Ok::<_, StatusCode>(serde_json::json!({
-            "ship": ctx.ship_id(),
-            "blobs": blobs,
-            "cloud_storage_used_bytes": entitlements.as_ref().map(|e| e.cloud_storage_used_bytes).unwrap_or(0),
-            "cloud_storage_quota_bytes": entitlements.as_ref().map(|e| e.cloud_storage_quota_bytes).unwrap_or(0),
-            "plan_tier": entitlements.as_ref().map(|e| e.plan_tier),
-        }))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(result))
-}
-
-async fn get_ship_blob(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(id): axum::extract::Path<Uuid>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let (record, bytes) = tokio::task::spawn_blocking(move || {
-        let radio = state
-            .radio
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        if now().is_none_or(|n| n >= a.expires) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let (record, bytes) = match radio.read_blob(id) {
-            Ok(result) => result,
-            Err(StoreError::Missing) => return Err(StatusCode::NOT_FOUND),
-            Err(StoreError::Denied) => return Err(StatusCode::FORBIDDEN),
-            Err(error) => return Err(status(error)),
-        };
-        if record.ship_id != ctx.ship_id() {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        Ok::<_, StatusCode>((record, bytes))
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-
-    let mut response = Response::new(axum::body::Body::from(bytes));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/octet-stream"),
-    );
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("private, no-store"),
-    );
-    response.headers_mut().insert(
-        "x-content-type-options",
-        axum::http::HeaderValue::from_static("nosniff"),
-    );
-    response.headers_mut().insert(
-        header::CONTENT_LENGTH,
-        axum::http::HeaderValue::from_str(&record.size_bytes.to_string())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    );
-    Ok(response)
-}
-
-async fn create_ship_blob(
-    State(state): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    Json(req): Json<CreateBlobRequest>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let commercial = state
-            .commercial
-            .as_ref()
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if n >= a.expires {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let bytes = match (req.content_base64, req.text) {
-            (Some(b64), _) => match decode_base64_std(&b64) {
-                Ok(b) => b,
-                Err(()) => {
-                    return Ok(radio_json_response(
-                        StatusCode::BAD_REQUEST,
-                        serde_json::json!({ "error": "invalid_base64", "message": "content_base64 is not valid base64." }),
-                    ));
-                }
-            },
-            (None, Some(txt)) => txt.into_bytes(),
-            (None, None) => {
-                return Ok(radio_json_response(
-                    StatusCode::BAD_REQUEST,
-                    serde_json::json!({ "error": "missing_content", "message": "Provide content_base64 or text." }),
-                ));
-            }
-        };
-        if bytes.len() > arcum_domain::radio::MAX_BLOB_BYTES {
-            return Ok(radio_json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                serde_json::json!({ "error": "blob_too_large", "message": "Blob exceeds single-upload size limit." }),
-            ));
-        }
-        // RadioStore performs the authoritative CAS quota reservation only
-        // after checking whether the same content is already present.
-        match radio.put_blob(
-            commercial,
-            ctx.user_id(),
-            req.filename,
-            req.content_type,
-            &bytes,
-            n,
-        ) {
-            Ok((blob, deduplicated)) => Ok(radio_json_response(
-                StatusCode::CREATED,
-                serde_json::json!({
-                    "blob": blob,
-                    "deduplicated": deduplicated,
-                }),
-            )),
-            Err(StoreError::Denied) => Ok(radio_json_response(
-                StatusCode::FORBIDDEN,
-                serde_json::json!({
-                    "error": "cloud_storage_quota_exceeded",
-                    "message": "Blob upload rejected by quota or validation."
-                }),
-            )),
-            Err(StoreError::Limit) => Ok(radio_json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                serde_json::json!({ "error": "blob_too_large", "message": "Blob exceeds storage limit." }),
-            )),
-            Err(e) => Err(status(e)),
-        }
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(result)
-}
-
-#[cfg(test)]
-#[test]
-fn graceful_detachment_is_exact_and_preserves_inflight_ownership() {
-    let id = Uuid::new_v4();
-    let entry = Arc::new(1u8);
-    let wrong = Arc::new(2u8);
-    let map = std::sync::Mutex::new(std::collections::HashMap::from([(id, Arc::clone(&entry))]));
-    assert!(detach_exact(&map, id, &wrong).is_none());
-    let detached = detach_exact(&map, id, &entry).unwrap();
-    assert!(Arc::ptr_eq(&detached, &entry));
-    assert!(detach_exact(&map, id, &entry).is_none());
-    // The detached owner keeps its local permit/transport alive until the
-    // bounded close attempt ends. Removing a map entry is not worker proof.
-    assert_eq!(Arc::strong_count(&entry), 2);
-}
-
-impl TerminalAccess {
-    fn remove(&self, id: Uuid) {
-        let entry = if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(&id)
-        } else {
-            None
-        };
-        if let Some(entry) = entry {
-            entry
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Release);
-            // Local cancellation releases only the browser permit. Neither
-            // disconnect nor expiry proves the supervisor reaped the worker.
-        }
-    }
-}
-fn terminal_error(e: crate::native_delivery::DeliveryError) -> StatusCode {
-    match e {
-        crate::native_delivery::DeliveryError::Claim(e) => status(e),
-        crate::native_delivery::DeliveryError::Clock => StatusCode::CONFLICT,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsoleOpen {
-    resource: Uuid,
-    visibility: Uuid,
-    tool: Uuid,
-    grant: Uuid,
-    cols: u16,
-    rows: u16,
-}
-async fn terminal_open(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<ConsoleOpen>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let session_pin = a.session_pin.ok_or(StatusCode::FORBIDDEN)?;
-    let t = s.terminals.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(&headers, &t.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if [q.resource, q.visibility, q.tool, q.grant]
-        .iter()
-        .any(Uuid::is_nil)
-        || !(1..=500).contains(&q.cols)
-        || !(1..=200).contains(&q.rows)
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let slot = t
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let runtime = t.runtime.clone();
-    let session = tokio::task::spawn_blocking(move || {
-        crate::native_terminal::Session::open(
-            runtime.as_ref(),
-            &s.registry,
-            &s.catalog(),
-            crate::native_terminal::OpenRequest {
-                user: a.user,
-                account_expires: a.expires,
-                resource: q.resource,
-                visibility: q.visibility,
-                tool: q.tool,
-                grant: q.grant,
-                cols: q.cols,
-                rows: q.rows,
-            },
-        )
-        .map_err(terminal_error)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    let id = Uuid::new_v4();
-    let expires = session.expires();
-    let delay = expires
-        .checked_sub(now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
-        .filter(|x| *x > 0)
-        .ok_or(StatusCode::CONFLICT)?;
-    let cancelled = session.cancel_handle();
-    let entry = Arc::new(TerminalEntry {
-        owner: a.user,
-        account_expires: a.expires,
-        session_pin,
-        expires,
-        cancelled,
-        session: std::sync::Mutex::new(session),
-        _slot: slot,
-    });
-    {
-        let mut sessions = t
-            .sessions
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if sessions.contains_key(&id) {
-            return Err(StatusCode::CONFLICT);
-        }
-        sessions.insert(id, entry);
-    }
-    let weak = Arc::downgrade(&t);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-        if let Some(t) = weak.upgrade() {
-            t.remove(id);
-        }
-    });
-    Ok(private(serde_json::json!({"session":id,"expires":expires})))
-}
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ConsoleInput {
-    Input { bytes: Vec<u8> },
-    Resize { cols: u16, rows: u16 },
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsoleExchange {
-    session: Uuid,
-    input: Option<ConsoleInput>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsoleClose {
-    session: Uuid,
-}
-fn terminal_entry(
-    t: &TerminalAccess,
-    a: VerifiedAccount,
-    id: Uuid,
-) -> Result<Arc<TerminalEntry>, StatusCode> {
-    let entry = t
-        .sessions
-        .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .get(&id)
-        .cloned()
-        .ok_or(StatusCode::CONFLICT)?;
-    if entry.owner != a.user
-        || entry.account_expires != a.expires
-        || a.session_pin != Some(entry.session_pin)
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
-        || now().is_none_or(|n| n >= entry.expires)
-    {
-        t.remove(id);
-        return Err(StatusCode::CONFLICT);
-    }
-    Ok(entry)
-}
-async fn terminal_exchange(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<ConsoleExchange>,
-) -> Result<Response, StatusCode> {
-    use arcum_domain::terminal_wire::{Direction, Frame};
-    let a = account(auth)?;
-    let t = s.terminals.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(&headers, &t.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let entry = terminal_entry(&t, a.clone(), q.session)?;
-    let input = q.input.map(|v| match v {
-        ConsoleInput::Input { bytes } => Frame::Input(bytes),
-        ConsoleInput::Resize { cols, rows } => Frame::Resize { cols, rows },
-    });
-    if input
-        .as_ref()
-        .is_some_and(|v| v.validate(Direction::ToConnector).is_err())
-    {
-        t.remove(q.session);
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let result = tokio::task::spawn_blocking(move || {
-        let mut session = entry.session.try_lock().map_err(|_| StatusCode::CONFLICT)?;
-        if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            session.close();
-            return Err(StatusCode::CONFLICT);
-        }
-        session
-            .exchange(&s.registry, &s.catalog(), a.user, a.expires, input.as_ref())
-            .map_err(terminal_error)
-    })
-    .await;
-    match result {
-        Ok(Ok(Some(Frame::Output(bytes)))) => {
-            Ok(private(serde_json::json!({"bytes":bytes,"closed":false})))
-        }
-        Ok(Ok(None)) => Ok(private(serde_json::json!({"bytes":[],"closed":false}))),
-        Ok(Ok(Some(Frame::Closed))) => {
-            t.remove(q.session);
-            Ok(private(serde_json::json!({"bytes":[],"closed":true})))
-        }
-        Ok(Err(e)) => {
-            t.remove(q.session);
-            Err(e)
-        }
-        _ => {
-            t.remove(q.session);
-            Err(StatusCode::SERVICE_UNAVAILABLE)
-        }
-    }
-}
-async fn terminal_close(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<ConsoleClose>,
-) -> Result<Response, StatusCode> {
-    let a = account(auth)?;
-    let t = s
-        .terminals
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(&headers, &t.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let entry = terminal_entry(t, a.clone(), q.session)?;
-    let entry = detach_exact(&t.sessions, q.session, &entry).ok_or(StatusCode::CONFLICT)?;
-    // Stop accepting new browser exchanges, but keep the local permit and
-    // transport alive for one bounded, currently authorized close attempt.
-    // A dropped HTTP request does not cancel the blocking cleanup task.
-    tokio::task::spawn_blocking(move || {
-        if let Ok(mut session) = entry.session.try_lock() {
-            let _ = session.exchange(
-                &s.registry,
-                &s.catalog(),
-                a.user,
-                a.expires,
-                Some(&arcum_domain::terminal_wire::Frame::Close),
-            );
-            session.close();
-        } else {
-            // An in-flight exchange owns the transport; revoke its local
-            // continuation instead of competing or replaying the close.
-            entry
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-    });
-    // Local disconnection only. Even a real worker ack is not independent
-    // descendant closure and must never release the native Terminal lease.
-    Ok(private(serde_json::json!({"disconnected":true})))
-}
-async fn terminal_asset(
-    auth: Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
-) -> Result<Response, StatusCode> {
-    account(auth)?;
-    let (mime, body) = match name.as_str() {
-        "xterm.css" => (
-            "text/css; charset=utf-8",
-            include_str!("native_bridge_assets/console/xterm.css"),
-        ),
-        "xterm.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/xterm.mjs"),
-        ),
-        "addon-fit.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/addon-fit.mjs"),
-        ),
-        "terminal.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/terminal.mjs"),
-        ),
-        "terminal-wire.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/terminal-wire.mjs"),
-        ),
-        "terminal-client.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/terminal-client.mjs"),
-        ),
-        "xterm.LICENSE" => (
-            "text/plain; charset=utf-8",
-            include_str!("native_bridge_assets/console/xterm.LICENSE"),
-        ),
-        "addon-fit.LICENSE" => (
-            "text/plain; charset=utf-8",
-            include_str!("native_bridge_assets/console/addon-fit.LICENSE"),
-        ),
-        _ => return Err(StatusCode::NOT_FOUND),
-    };
-    Ok(asset(mime, body))
-}
-
-#[cfg(test)]
-mod amf_upstream_tests {
-    use super::*;
-
-    #[test]
-    fn upstream_needs_both_host_binding_and_session_and_denies_without_fallback() {
-        let req = || JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: serde_json::json!(17),
-            method: "amf/call".into(),
-            params: serde_json::json!({"pilot":"untrusted"}),
-        };
-        let deny: AmfUpstream = Arc::new(|pin, ship, pilot, expiry, method, _| {
-            assert_eq!(pin, &[1; 32]);
-            assert_eq!(
-                (ship, pilot, expiry, method),
-                ("ship", "pilot", 22, "amf/call")
-            );
-            Err(AmfUpstreamError::Denied)
-        });
-        for (hook, pin) in [
-            (None, Some(&[1; 32])),
-            (Some(&deny), None),
-            (Some(&deny), Some(&[1; 32])),
-        ] {
-            let response = amf_rpc(hook, pin, "ship", "pilot", 22, req());
-            assert_eq!(response["id"], 17);
-            assert_eq!(response["error"]["code"], -32003);
-            assert!(response.get("result").is_none());
-        }
-    }
-
-    #[test]
-    fn typed_amf_outcomes_are_distinct_and_never_offer_retry() {
-        for (error, code, label) in [
-            (AmfUpstreamError::Denied, -32003, "refused"),
-            (AmfUpstreamError::Unavailable, -32005, "unavailable"),
-            (AmfUpstreamError::OutcomeUnknown, -32004, "unknown"),
-        ] {
-            let hook: AmfUpstream = Arc::new(move |_, _, _, _, _, _| Err(error));
-            let response = amf_rpc(
-                Some(&hook),
-                Some(&[1; 32]),
-                "ship",
-                "pilot",
-                22,
-                JsonRpcRequest {
-                    jsonrpc: "2.0".into(),
-                    id: serde_json::json!(17),
-                    method: "amf/call".into(),
-                    params: serde_json::json!({}),
-                },
-            );
-            assert_eq!(response["error"]["code"], code);
-            assert_eq!(response["error"]["data"]["outcome"], label);
-            assert_eq!(response["error"]["data"]["retryable"], false);
-            assert!(response.get("result").is_none());
-        }
-        let legacy: LegacyAmfUpstream = Arc::new(|_, _, _, _, _, _| None);
-        let hook = legacy_amf_upstream(legacy);
-        assert_eq!(
-            hook(&[1; 32], "s", "p", 22, "amf/call", serde_json::json!({})),
-            Err(AmfUpstreamError::OutcomeUnknown)
-        );
-    }
-}
-
-#[path = "native_bridge_gateway.rs"]
-mod gateway;
-
-#[cfg(all(test, unix, not(feature = "native-grid")))]
-#[path = "native_bridge_vault_test.rs"]
-mod vault_route_tests;
+  refreshMe();
+})();
