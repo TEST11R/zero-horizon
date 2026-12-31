@@ -1095,6 +1095,8 @@ mod tests {
                     pilot_kind: PilotKind::Human,
                     active: true,
                     revision: 1,
+                    assigned_by: None,
+                    assigned_by_kind: None,
                 },
                 ShipMembership {
                     id: Uuid::new_v4(),
@@ -1104,6 +1106,8 @@ mod tests {
                     pilot_kind: PilotKind::AiAgent,
                     active: true,
                     revision: 1,
+                    assigned_by: None,
+                    assigned_by_kind: None,
                 },
             ],
         )
