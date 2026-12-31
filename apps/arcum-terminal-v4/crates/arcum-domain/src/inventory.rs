@@ -265,3 +265,235 @@ mod tests {
         );
     }
 }
+
+/// Extendable Inventory Type Registry entry (Owner decision 2026-12-31).
+/// Data-driven, not a closed enum.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryTypeEntry {
+    pub inventory_type_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub is_seed: bool,
+    #[serde(default)]
+    pub created_by: Option<Uuid>,
+    pub active: bool,
+    pub created_at: u64,
+}
+
+/// Extendable Network Type Registry entry (Owner decision 2026-12-31).
+/// Seeded with CGNAT (dynamic IP) and Dedicated IP (preferred by buyers).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkTypeEntry {
+    pub network_type_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub preferred: bool,
+    pub is_seed: bool,
+    #[serde(default)]
+    pub created_by: Option<Uuid>,
+    pub active: bool,
+    pub created_at: u64,
+}
+
+// Stable deterministic seed UUIDs for the owner-specified seed entries.
+pub const SEED_INVENTORY_BARE_METAL_ID: Uuid =
+    Uuid::from_u128(0x0000_0001_0000_4000_8000_0000_0000_0001);
+pub const SEED_INVENTORY_VIRTUAL_ID: Uuid =
+    Uuid::from_u128(0x0000_0001_0000_4000_8000_0000_0000_0002);
+pub const SEED_INVENTORY_DESKTOP_ID: Uuid =
+    Uuid::from_u128(0x0000_0001_0000_4000_8000_0000_0000_0003);
+
+pub const SEED_NETWORK_CGNAT_ID: Uuid =
+    Uuid::from_u128(0x0000_0002_0000_4000_8000_0000_0000_0001);
+pub const SEED_NETWORK_DEDICATED_IP_ID: Uuid =
+    Uuid::from_u128(0x0000_0002_0000_4000_8000_0000_0000_0002);
+
+pub fn seed_inventory_types(now: u64) -> Vec<InventoryTypeEntry> {
+    vec![
+        InventoryTypeEntry {
+            inventory_type_id: SEED_INVENTORY_BARE_METAL_ID,
+            name: "Bare metal".into(),
+            description: Some("Dedicated physical hardware server".into()),
+            is_seed: true,
+            created_by: None,
+            active: true,
+            created_at: now,
+        },
+        InventoryTypeEntry {
+            inventory_type_id: SEED_INVENTORY_VIRTUAL_ID,
+            name: "Virtual".into(),
+            description: Some("Virtual private server or VM instance".into()),
+            is_seed: true,
+            created_by: None,
+            active: true,
+            created_at: now,
+        },
+        InventoryTypeEntry {
+            inventory_type_id: SEED_INVENTORY_DESKTOP_ID,
+            name: "Desktop".into(),
+            description: Some("Workstation or desktop host".into()),
+            is_seed: true,
+            created_by: None,
+            active: true,
+            created_at: now,
+        },
+    ]
+}
+
+pub fn seed_network_types(now: u64) -> Vec<NetworkTypeEntry> {
+    vec![
+        NetworkTypeEntry {
+            network_type_id: SEED_NETWORK_CGNAT_ID,
+            name: "CGNAT".into(),
+            description: Some("Carrier-grade NAT / dynamic IP address".into()),
+            preferred: false,
+            is_seed: true,
+            created_by: None,
+            active: true,
+            created_at: now,
+        },
+        NetworkTypeEntry {
+            network_type_id: SEED_NETWORK_DEDICATED_IP_ID,
+            name: "Dedicated IP".into(),
+            description: Some("Dedicated static IP address (preferred by buyers)".into()),
+            preferred: true,
+            is_seed: true,
+            created_by: None,
+            active: true,
+            created_at: now,
+        },
+    ]
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryTypeRegistry {
+    pub entries: Vec<InventoryTypeEntry>,
+}
+
+impl InventoryTypeRegistry {
+    pub fn seeded(now: u64) -> Self {
+        Self {
+            entries: seed_inventory_types(now),
+        }
+    }
+
+    pub fn add_custom(
+        &mut self,
+        id: Uuid,
+        name: &str,
+        description: Option<String>,
+        admin_id: Uuid,
+        now: u64,
+    ) -> Result<InventoryTypeEntry, InventoryError> {
+        let trimmed = name.trim();
+        if id.is_nil() || admin_id.is_nil() || trimmed.is_empty() || trimmed.len() > 64 || now == 0 {
+            return Err(InventoryError::Invalid);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|e| e.inventory_type_id == id || e.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(InventoryError::Duplicate);
+        }
+        let entry = InventoryTypeEntry {
+            inventory_type_id: id,
+            name: trimmed.to_string(),
+            description: description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+            is_seed: false,
+            created_by: Some(admin_id),
+            active: true,
+            created_at: now,
+        };
+        self.entries.push(entry.clone());
+        Ok(entry)
+    }
+
+    pub fn find_by_name(&self, name: &str) -> Option<&InventoryTypeEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.active && e.name.eq_ignore_ascii_case(name.trim()))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkTypeRegistry {
+    pub entries: Vec<NetworkTypeEntry>,
+}
+
+impl NetworkTypeRegistry {
+    pub fn seeded(now: u64) -> Self {
+        Self {
+            entries: seed_network_types(now),
+        }
+    }
+
+    pub fn preferred(&self) -> Option<&NetworkTypeEntry> {
+        self.entries.iter().find(|e| e.active && e.preferred)
+    }
+
+    pub fn add_custom(
+        &mut self,
+        id: Uuid,
+        name: &str,
+        description: Option<String>,
+        preferred: bool,
+        admin_id: Uuid,
+        now: u64,
+    ) -> Result<NetworkTypeEntry, InventoryError> {
+        let trimmed = name.trim();
+        if id.is_nil() || admin_id.is_nil() || trimmed.is_empty() || trimmed.len() > 64 || now == 0 {
+            return Err(InventoryError::Invalid);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|e| e.network_type_id == id || e.name.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(InventoryError::Duplicate);
+        }
+        let entry = NetworkTypeEntry {
+            network_type_id: id,
+            name: trimmed.to_string(),
+            description: description.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
+            preferred,
+            is_seed: false,
+            created_by: Some(admin_id),
+            active: true,
+            created_at: now,
+        };
+        self.entries.push(entry.clone());
+        Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn inventory_and_network_registries_are_seeded_and_extendable() {
+        let mut inv = InventoryTypeRegistry::seeded(1_700_000_000);
+        assert_eq!(inv.entries.len(), 3);
+        assert!(inv.find_by_name("Bare metal").is_some());
+        assert!(inv.find_by_name("virtual").is_some());
+        assert!(inv.find_by_name("Desktop").is_some());
+
+        let admin = Uuid::new_v4();
+        let added = inv
+            .add_custom(Uuid::new_v4(), "GPU Cluster", Some("Multi-GPU node".into()), admin, 1_700_000_010)
+            .expect("add custom");
+        assert!(!added.is_seed);
+        assert_eq!(inv.entries.len(), 4);
+        assert_eq!(
+            inv.add_custom(Uuid::new_v4(), "gpu cluster", None, admin, 1_700_000_020),
+            Err(InventoryError::Duplicate)
+        );
+
+        let net = NetworkTypeRegistry::seeded(1_700_000_000);
+        assert_eq!(net.entries.len(), 2);
+        assert_eq!(net.preferred().map(|e| e.name.as_str()), Some("Dedicated IP"));
+    }
+}

@@ -422,3 +422,6 @@ pub mod terminal_wire;
 pub mod radio;
 
 pub mod automation;
+
+pub mod zero_app_client;
+pub mod hanger;

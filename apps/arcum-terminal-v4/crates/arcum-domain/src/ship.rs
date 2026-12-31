@@ -25,6 +25,8 @@ pub enum PilotKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShipMembership {
     pub id: Uuid,
+    /// Account identity (mapped 1:1 with the legacy Pilot UUID).
+    #[serde(alias = "account_id")]
     pub user_id: Uuid,
     pub ship_id: Uuid,
     pub role: ShipRole,
@@ -32,6 +34,19 @@ pub struct ShipMembership {
     pub pilot_kind: PilotKind,
     pub active: bool,
     pub revision: u64,
+    /// Registrar account that invited or assigned this member (if Crew).
+    #[serde(default)]
+    pub assigned_by: Option<Uuid>,
+    /// Whether the registrar was Human or AI.
+    #[serde(default)]
+    pub assigned_by_kind: Option<PilotKind>,
+}
+
+impl ShipMembership {
+    /// Returns the Zero App Client `account_id` linked to this membership.
+    pub fn account_id(&self) -> Uuid {
+        self.user_id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -175,6 +190,8 @@ mod tests {
             pilot_kind: PilotKind::Human,
             active: true,
             revision: 1,
+            assigned_by: None,
+            assigned_by_kind: None,
         }
     }
     #[test]
@@ -272,5 +289,298 @@ mod tests {
         let ctx = snap.select(ai_crew.user_id).unwrap();
         assert_eq!(ctx.role(), ShipRole::Crew);
         assert_eq!(ctx.pilot_kind(), PilotKind::AiAgent);
+    }
+}
+
+/// Ship classification derived from server count (Owner decision 2026-12-31).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShipType {
+    /// 1–24 servers
+    WaterBoat,
+    /// 25–49 servers
+    OrbitalShip,
+    /// 50–99 servers
+    SpaceShip,
+    /// 100+ servers
+    Intergalactic,
+}
+
+/// Configuration for deriving `ShipType`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipTypeConfig {
+    /// TBD: Owner decision 2026-12-31 left open whether rented servers count toward ShipType.
+    /// Defaults to `false` (owned-only).
+    pub count_rented_servers: bool,
+}
+
+/// Derive a Ship's type from its owned and rented server counts.
+/// Returns `None` when the effective server count is 0.
+pub fn derive_ship_type(
+    owned_servers: u32,
+    rented_servers: u32,
+    cfg: ShipTypeConfig,
+) -> Option<ShipType> {
+    let count = if cfg.count_rented_servers {
+        owned_servers.saturating_add(rented_servers)
+    } else {
+        owned_servers
+    };
+    match count {
+        0 => None,
+        1..=24 => Some(ShipType::WaterBoat),
+        25..=49 => Some(ShipType::OrbitalShip),
+        50..=99 => Some(ShipType::SpaceShip),
+        _ => Some(ShipType::Intergalactic),
+    }
+}
+
+/// Persistent Ship record owned by a single Master account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShipRecord {
+    pub ship_id: Uuid,
+    pub name: String,
+    pub owner_account_id: Uuid,
+    #[serde(default = "default_true")]
+    pub can_buy: bool,
+    #[serde(default)]
+    pub can_sell: bool,
+    #[serde(default)]
+    pub storefront_enabled: bool,
+    #[serde(default = "default_true")]
+    pub active: bool,
+    #[serde(default)]
+    pub provider: bool,
+    #[serde(default)]
+    pub owned_server_count: u32,
+    #[serde(default)]
+    pub rented_server_count: u32,
+    pub created_at: u64,
+    pub revision: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl ShipRecord {
+    pub fn new(
+        ship_id: Uuid,
+        name: &str,
+        owner_account_id: Uuid,
+        created_at: u64,
+    ) -> Result<Self, ShipError> {
+        let trimmed = name.trim().to_string();
+        if ship_id.is_nil()
+            || owner_account_id.is_nil()
+            || trimmed.is_empty()
+            || trimmed.len() > 80
+            || created_at == 0
+        {
+            return Err(ShipError::Invalid);
+        }
+        Ok(Self {
+            ship_id,
+            name: trimmed,
+            owner_account_id,
+            can_buy: true,
+            can_sell: false,
+            storefront_enabled: false,
+            active: true,
+            provider: false,
+            owned_server_count: 0,
+            rented_server_count: 0,
+            created_at,
+            revision: 1,
+        })
+    }
+
+    pub fn ship_type(&self, cfg: ShipTypeConfig) -> Option<ShipType> {
+        derive_ship_type(self.owned_server_count, self.rented_server_count, cfg)
+    }
+}
+
+/// Lifecycle state of a Crew invitation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationState {
+    Pending,
+    Accepted,
+    Declined,
+    Expired,
+    Revoked,
+}
+
+/// Default invitation TTL: 7 days (TBD: owner has not fixed exact expiry duration).
+pub const DEFAULT_INVITE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// One-use, expiring Crew invitation issued by a Ship's Master (registrar) for an existing account.
+/// Invitations always grant `ShipRole::Crew` — never a second Master.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrewInvitation {
+    pub invitation_id: Uuid,
+    pub ship_id: Uuid,
+    pub invited_account_id: Uuid,
+    pub invited_by_account_id: Uuid,
+    pub registrar_kind: PilotKind,
+    pub rank: ShipRole,
+    pub state: InvitationState,
+    pub created_at: u64,
+    pub expires_at: u64,
+    #[serde(default)]
+    pub decided_at: Option<u64>,
+    pub revision: u64,
+}
+
+impl CrewInvitation {
+    pub fn issue(
+        invitation_id: Uuid,
+        ship_id: Uuid,
+        invited_account_id: Uuid,
+        invited_by_account_id: Uuid,
+        registrar_kind: PilotKind,
+        created_at: u64,
+        expires_at: u64,
+    ) -> Result<Self, ShipError> {
+        if invitation_id.is_nil()
+            || ship_id.is_nil()
+            || invited_account_id.is_nil()
+            || invited_by_account_id.is_nil()
+            || invited_account_id == invited_by_account_id
+            || created_at == 0
+            || expires_at <= created_at
+        {
+            return Err(ShipError::Invalid);
+        }
+        Ok(Self {
+            invitation_id,
+            ship_id,
+            invited_account_id,
+            invited_by_account_id,
+            registrar_kind,
+            rank: ShipRole::Crew,
+            state: InvitationState::Pending,
+            created_at,
+            expires_at,
+            decided_at: None,
+            revision: 1,
+        })
+    }
+
+    pub fn is_expired(&self, now: u64) -> bool {
+        now >= self.expires_at
+    }
+
+    /// Accept the invitation once, before expiry, by the exact invited account.
+    pub fn accept(&mut self, actor_account_id: Uuid, now: u64) -> Result<(), ShipError> {
+        if actor_account_id != self.invited_account_id {
+            return Err(ShipError::Denied);
+        }
+        if self.rank != ShipRole::Crew {
+            return Err(ShipError::Invalid);
+        }
+        if self.state != InvitationState::Pending {
+            return Err(ShipError::Stale);
+        }
+        if self.is_expired(now) {
+            self.state = InvitationState::Expired;
+            self.decided_at = Some(now);
+            self.revision = self.revision.saturating_add(1);
+            return Err(ShipError::Stale);
+        }
+        self.state = InvitationState::Accepted;
+        self.decided_at = Some(now);
+        self.revision = self.revision.saturating_add(1);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrewAuditAction {
+    ShipCreated,
+    InviteIssued,
+    InviteAccepted,
+    CrewAssigned,
+    CrewRevoked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrewAuditEvent {
+    pub event_id: Uuid,
+    pub ship_id: Uuid,
+    pub action: CrewAuditAction,
+    pub target_account_id: Uuid,
+    pub registrar_account_id: Uuid,
+    pub registrar_kind: PilotKind,
+    pub occurred_at: u64,
+    #[serde(default)]
+    pub invitation_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+
+    #[test]
+    fn ship_type_thresholds_and_rented_flag() {
+        let owned_only = ShipTypeConfig::default();
+        assert!(!owned_only.count_rented_servers);
+        assert_eq!(derive_ship_type(0, 10, owned_only), None);
+        assert_eq!(derive_ship_type(1, 0, owned_only), Some(ShipType::WaterBoat));
+        assert_eq!(derive_ship_type(24, 50, owned_only), Some(ShipType::WaterBoat));
+        assert_eq!(derive_ship_type(25, 0, owned_only), Some(ShipType::OrbitalShip));
+        assert_eq!(derive_ship_type(49, 0, owned_only), Some(ShipType::OrbitalShip));
+        assert_eq!(derive_ship_type(50, 0, owned_only), Some(ShipType::SpaceShip));
+        assert_eq!(derive_ship_type(99, 0, owned_only), Some(ShipType::SpaceShip));
+        assert_eq!(derive_ship_type(100, 0, owned_only), Some(ShipType::Intergalactic));
+        assert_eq!(derive_ship_type(250, 0, owned_only), Some(ShipType::Intergalactic));
+
+        let with_rented = ShipTypeConfig { count_rented_servers: true };
+        assert_eq!(derive_ship_type(10, 15, with_rented), Some(ShipType::OrbitalShip));
+        assert_eq!(derive_ship_type(20, 80, with_rented), Some(ShipType::Intergalactic));
+    }
+
+    #[test]
+    fn invite_one_use_expiry_and_actor_check() {
+        let ship = Uuid::new_v4();
+        let master = Uuid::new_v4();
+        let invitee = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        let mut inv = CrewInvitation::issue(
+            Uuid::new_v4(),
+            ship,
+            invitee,
+            master,
+            PilotKind::AiAgent,
+            1_000,
+            2_000,
+        )
+        .expect("issue");
+        assert_eq!(inv.rank, ShipRole::Crew);
+        assert_eq!(inv.registrar_kind, PilotKind::AiAgent);
+
+        // Wrong actor denied
+        assert_eq!(inv.accept(other, 1_500), Err(ShipError::Denied));
+        // Invitee accepts once
+        assert_eq!(inv.accept(invitee, 1_500), Ok(()));
+        assert_eq!(inv.state, InvitationState::Accepted);
+        // Second accept refused (one-use)
+        assert_eq!(inv.accept(invitee, 1_501), Err(ShipError::Stale));
+
+        // Expired invite refused
+        let mut exp = CrewInvitation::issue(
+            Uuid::new_v4(),
+            ship,
+            invitee,
+            master,
+            PilotKind::Human,
+            1_000,
+            2_000,
+        )
+        .expect("issue");
+        assert_eq!(exp.accept(invitee, 2_000), Err(ShipError::Stale));
+        assert_eq!(exp.state, InvitationState::Expired);
     }
 }

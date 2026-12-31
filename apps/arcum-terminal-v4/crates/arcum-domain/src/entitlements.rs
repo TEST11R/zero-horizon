@@ -1,4 +1,5 @@
 //! Ship subscription plans, cloud storage & inventory quotas, and executor tier entitlements.
+pub use crate::zero_app_client::{Lvl4StorageConfig, MembershipLevel, MembershipType, ServerSlotLimit};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -41,6 +42,7 @@ impl PlanTier {
             PlanTier::BaseLocal => ShipEntitlements {
                 ship_id,
                 plan_tier: self,
+                membership_level: Some(self.to_membership_level()),
                 cloud_storage_quota_bytes: 0,
                 cloud_storage_used_bytes: 0,
                 inventory_limit: 5,
@@ -53,6 +55,7 @@ impl PlanTier {
             PlanTier::Standard10G => ShipEntitlements {
                 ship_id,
                 plan_tier: self,
+                membership_level: Some(self.to_membership_level()),
                 cloud_storage_quota_bytes: 10 * GIB,
                 cloud_storage_used_bytes: 0,
                 inventory_limit: 10,
@@ -65,6 +68,7 @@ impl PlanTier {
             PlanTier::Level3Pro50G => ShipEntitlements {
                 ship_id,
                 plan_tier: self,
+                membership_level: Some(self.to_membership_level()),
                 cloud_storage_quota_bytes: 50 * GIB,
                 cloud_storage_used_bytes: 0,
                 inventory_limit: 50,
@@ -84,6 +88,7 @@ pub enum EntitlementError {
     InventoryLimitExceeded,
     ExecutorModeNotAllowed,
     InvalidEntitlement,
+    ShipCreationNotAllowed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +96,9 @@ pub enum EntitlementError {
 pub struct ShipEntitlements {
     pub ship_id: Uuid,
     pub plan_tier: PlanTier,
+    /// Account-level membership level (Owner decision 2026-12-31). Optional for backward-compatible reads of legacy rows.
+    #[serde(default)]
+    pub membership_level: Option<MembershipLevel>,
     pub cloud_storage_quota_bytes: u64,
     pub cloud_storage_used_bytes: u64,
     pub inventory_limit: u32,
@@ -231,5 +239,139 @@ mod tests {
             e.check_executor_mode(ExecutorMode::Level3BackendExecutor),
             Ok(())
         );
+    }
+}
+
+impl PlanTier {
+    /// Documented migration from legacy per-Ship `PlanTier` to account `MembershipLevel`
+    /// (Owner decision 2026-12-31):
+    /// - `BaseLocal` (legacy 5 servers, 0 GB) -> `Lvl2` for existing Ships so live Ships keep Ship ability
+    ///   (`Lvl1` is Spectator with no Ship).
+    /// - `Standard10G` (legacy 10 servers, 10 GB) -> `Lvl2` (up to 10 servers, 1 GB).
+    /// - `Level3Pro50G` (legacy 50 servers, 50 GB) -> `Lvl3` (up to 50 servers, 10 GB).
+    pub fn to_membership_level(self) -> MembershipLevel {
+        match self {
+            PlanTier::BaseLocal => MembershipLevel::Lvl2,
+            PlanTier::Standard10G => MembershipLevel::Lvl2,
+            PlanTier::Level3Pro50G => MembershipLevel::Lvl3,
+        }
+    }
+}
+
+impl ShipEntitlements {
+    /// Build entitlements for a Ship from its Master's `MembershipLevel`.
+    /// Refuses `Lvl1` (Spectator cannot own a Ship).
+    pub fn from_membership_level(
+        ship_id: Uuid,
+        level: MembershipLevel,
+        lvl4_cfg: Lvl4StorageConfig,
+        updated_at: u64,
+    ) -> Result<Self, EntitlementError> {
+        if ship_id.is_nil() || updated_at == 0 {
+            return Err(EntitlementError::InvalidEntitlement);
+        }
+        if !level.can_create_ship() {
+            return Err(EntitlementError::ShipCreationNotAllowed);
+        }
+        let (plan_tier, inventory_limit, cloud_storage_quota_bytes, executor_mode_allowed, reqs, tokens) =
+            match level {
+                MembershipLevel::Lvl1 => return Err(EntitlementError::ShipCreationNotAllowed),
+                MembershipLevel::Lvl2 => (
+                    PlanTier::Standard10G,
+                    10,
+                    GIB,
+                    ExecutorMode::LocalDirect,
+                    25_000,
+                    2_000_000,
+                ),
+                MembershipLevel::Lvl3 => (
+                    PlanTier::Level3Pro50G,
+                    50,
+                    10 * GIB,
+                    ExecutorMode::Level3BackendExecutor,
+                    250_000,
+                    25_000_000,
+                ),
+                MembershipLevel::Lvl4 => (
+                    PlanTier::Level3Pro50G,
+                    u32::MAX, // 100+ unbounded
+                    lvl4_cfg.lvl4_storage_quota_bytes.unwrap_or(u64::MAX),
+                    ExecutorMode::Level3BackendExecutor,
+                    1_000_000,
+                    100_000_000,
+                ),
+            };
+        Ok(Self {
+            ship_id,
+            plan_tier,
+            membership_level: Some(level),
+            cloud_storage_quota_bytes,
+            cloud_storage_used_bytes: 0,
+            inventory_limit,
+            inventory_used: 0,
+            executor_mode_allowed,
+            connector_request_limit_monthly: reqs,
+            ai_token_limit_monthly: tokens,
+            updated_at,
+        })
+    }
+
+    /// Returns the effective `MembershipLevel`, migrating legacy rows without `membership_level`.
+    pub fn effective_membership_level(&self) -> MembershipLevel {
+        self.membership_level
+            .unwrap_or_else(|| self.plan_tier.to_membership_level())
+    }
+}
+
+#[cfg(test)]
+mod membership_migration_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_rows_deserialize_and_migrate_cleanly() {
+        let ship_id = Uuid::new_v4();
+        let legacy_json = serde_json::json!({
+            "ship_id": ship_id,
+            "plan_tier": "base_local",
+            "cloud_storage_quota_bytes": 0,
+            "cloud_storage_used_bytes": 0,
+            "inventory_limit": 5,
+            "inventory_used": 1,
+            "executor_mode_allowed": "local_direct",
+            "connector_request_limit_monthly": 1000,
+            "ai_token_limit_monthly": 100000,
+            "updated_at": 1700000000
+        });
+        let parsed: ShipEntitlements = serde_json::from_value(legacy_json).expect("legacy row");
+        assert_eq!(parsed.membership_level, None);
+        assert_eq!(parsed.effective_membership_level(), MembershipLevel::Lvl2);
+        assert_eq!(PlanTier::Standard10G.to_membership_level(), MembershipLevel::Lvl2);
+        assert_eq!(PlanTier::Level3Pro50G.to_membership_level(), MembershipLevel::Lvl3);
+    }
+
+    #[test]
+    fn from_membership_level_enforces_owner_decisions() {
+        let ship_id = Uuid::new_v4();
+        let cfg = Lvl4StorageConfig {
+            lvl4_storage_quota_bytes: Some(200 * GIB),
+        };
+        assert_eq!(
+            ShipEntitlements::from_membership_level(ship_id, MembershipLevel::Lvl1, cfg, 100),
+            Err(EntitlementError::ShipCreationNotAllowed)
+        );
+        let l2 = ShipEntitlements::from_membership_level(ship_id, MembershipLevel::Lvl2, cfg, 100)
+            .expect("lvl2");
+        assert_eq!(l2.inventory_limit, 10);
+        assert_eq!(l2.cloud_storage_quota_bytes, GIB);
+
+        let l3 = ShipEntitlements::from_membership_level(ship_id, MembershipLevel::Lvl3, cfg, 100)
+            .expect("lvl3");
+        assert_eq!(l3.inventory_limit, 50);
+        assert_eq!(l3.cloud_storage_quota_bytes, 10 * GIB);
+
+        let l4 = ShipEntitlements::from_membership_level(ship_id, MembershipLevel::Lvl4, cfg, 100)
+            .expect("lvl4");
+        assert_eq!(l4.cloud_storage_quota_bytes, 200 * GIB);
+        assert_eq!(l4.check_inventory_allowance(150), Ok(()));
     }
 }

@@ -129,6 +129,8 @@ mod tests {
             pilot_kind: PilotKind::Human,
             active: true,
             revision: 1,
+            assigned_by: None,
+            assigned_by_kind: None,
         };
         let mut members = vec![m(u, role)];
         if role == ShipRole::Crew {
