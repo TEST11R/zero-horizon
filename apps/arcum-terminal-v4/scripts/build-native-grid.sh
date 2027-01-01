@@ -39,10 +39,17 @@ cmp "$repo/$contract" "$stage/crates/arcum-zh-host/src/../../../../../components
 # Existing authorized Cargo source caches can be used offline.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$out/target}"
 cd "$stage"
+# The native package stager needs Cargo's actual compiler-artifact events.
+# Other callers retain the existing output and feature selection.
+case "${ARCUM_NATIVE_ARTIFACT_MESSAGES:-0}" in
+    0) set -- ;;
+    1) set -- --message-format=json ;;
+    *) echo "invalid artifact message selector" >&2; exit 2 ;;
+esac
 if [ "${ARCUM_NATIVE_OFFLINE:-0}" = 1 ]; then
-    cargo build --offline --locked --release -p arcum-zh-host --features native-grid --bins
+    cargo build --offline --locked --release -p arcum-zh-host --features native-grid --bins "$@"
 else
-    cargo build --locked --release -p arcum-zh-host --features native-grid --bins
+    cargo build --locked --release -p arcum-zh-host --features native-grid --bins "$@"
 fi
 sha256sum "$CARGO_TARGET_DIR/release/arcum-zh-host" "$CARGO_TARGET_DIR/release/zh-t4-worker" "$stage/Cargo.lock"
 echo "Native binaries built; ordinary recovery preflight only; critical authority remains gated. No service started."

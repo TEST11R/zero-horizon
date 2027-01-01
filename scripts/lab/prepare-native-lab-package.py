@@ -73,7 +73,7 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
                 os.fsync(f.fileno())
             target.chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid","native-witnessed-critical-fence-grid") else 0o400)
             observed[name] = digest(data)
-        v["verify_native_receipt"](receipt, observed,profile)
+        v["verify_native_receipt"](receipt, observed, profile, require_provenance=True)
         for name, data in (("build-receipt.json", receipt_bytes), ("build.log", build_log)):
             with (output / name).open("xb") as f:
                 f.write(data)

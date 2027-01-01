@@ -4,6 +4,14 @@
 set -eu
 [ "$#" -eq 0 ] || { echo "usage: SSDB_BIN=... SSDB_SHA256=... ZH_PLATFORM_LAB_WORKER=... ZH_PLATFORM_LAB_WORKER_SHA=... $0" >&2; exit 2; }
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+# Optional native Auth uses the pinned source requiring stable Rust 1.95.0.
+# Select only an already installed private toolchain before any fixture write.
+if [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ]; then
+    native_auth_bin=$(python3 -IB "$root/scripts/native-auth-toolchain.py") || exit 2
+    PATH="$native_auth_bin:$PATH"
+    RUSTC="$native_auth_bin/rustc"
+    export PATH RUSTC
+fi
 bin=$(realpath "${SSDB_BIN:?set verified SSDB CLI path}")
 expected=${SSDB_SHA256:?set verified SSDB SHA256}
 worker=$(realpath "${ZH_PLATFORM_LAB_WORKER:?set verified fixture worker}")
@@ -92,6 +100,31 @@ case "${AMF_PLATFORM_AUTH_RACK:-0}" in
        case "${AMF_PLATFORM_TEST_CASE:-mixed}" in mixed|local_cpu) ;; *) exit 2 ;; esac ;;
     *) echo "invalid persistent Auth fixture selector" >&2; exit 2 ;;
 esac
+# E5 cases are independent, fresh native Auth RACK fixtures. They
+# deliberately exhaust the unchanged logical Auth budget; never run them
+# with a browser, external network provider, metric, or a mixed CPU effect.
+case "${AMF_PLATFORM_CPU_BUDGET_GAP:-0}" in
+    0) ;;
+    1) [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = local_cpu ] &&
+       [ "${AMF_PLATFORM_ASYNC:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_R2D2:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] || exit 2 ;;
+    *) echo "invalid CPU budget gap selector" >&2; exit 2 ;;
+esac
+if [ "${AMF_PLATFORM_TEST_PHASE:-full}" = budget-logout ]; then
+    [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] &&
+    [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+    [ "${AMF_PLATFORM_OWNER_TRUST:-0}" = 1 ] &&
+    [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] &&
+    [ "${AMF_PLATFORM_TEST_FAMILY:-all}" = ai ] &&
+    [ "${AMF_PLATFORM_CPU_BUDGET_GAP:-0}" = 0 ] &&
+    [ "${AMF_PLATFORM_R2D2:-0}" = 0 ] &&
+    [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 0 ] &&
+    [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] || exit 2
+fi
 case "${AMF_PLATFORM_TEST_PROFILE:-debug}" in
     debug) set -- ;;
     release) set -- --release ;;

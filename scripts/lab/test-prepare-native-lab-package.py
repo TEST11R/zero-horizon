@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
         receipt["artifacts"][name]["grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
     receipt["artifacts"]["ssdb"].update(source_revision=receipt["canonical_grid_revision"],
         source_tree="5a81d9b94b60434992d8c502dadcd757aef6ae2f",build_evidence_sha256="1"*64)
+    runpy.run_path(str(Path(__file__).resolve().with_name("_test-build-provenance-fixture.py")))["add"](receipt)
     rp=stage/"build-receipt.json"; rp.write_text(json.dumps(receipt))
     log=root/"stage.log"; log.write_text("synthetic build log, not release evidence\n")
     status=root/"stage.status";status.write_text("STAGE_EXIT=0\n")
@@ -51,6 +52,11 @@ with tempfile.TemporaryDirectory() as tmp:
     reject(lambda:prepare(bad,commit="c"*40),bad)
     reject(lambda:prepare(bad,receipt_hash="0"*64),bad)
     reject(lambda:prepare(bad,log_hash="0"*64),bad)
+    original_receipt=rp.read_bytes()
+    without_provenance=json.loads(original_receipt);without_provenance.pop("build_provenance")
+    rp.write_text(json.dumps(without_provenance))
+    reject(lambda:prepare(bad,receipt_hash=digest(rp.read_bytes())),bad)
+    rp.write_bytes(original_receipt)
     status.write_text("STAGE_EXIT=1\n");reject(lambda:prepare(bad),bad);status.write_text("STAGE_EXIT=0\n")
     path=bins/"zero-horizon-panel"; original=path.read_bytes();path.write_bytes(b"changed")
     reject(lambda:prepare(bad),bad);path.write_bytes(original)

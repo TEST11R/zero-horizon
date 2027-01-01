@@ -267,8 +267,11 @@ AI work, NOT RELEASE, not independently reviewed by a human specialist.
 
 Set CARGO_HOME and RUSTUP_HOME explicitly for nonstandard Rust locations.
 The installer also recognizes an existing .cargo/bin/rustup on PATH and
-its sibling .rustup/toolchains. Both pinned cargo versions are invoked
+its sibling .rustup/toolchains. Both ordinary pinned cargo versions are invoked
 through rustup when available. A standalone compatible Cargo remains supported.
+The separate optional AMF native Auth qualification requires exact stable Rust/Cargo
+1.95.0 for its pinned canonical Auth dependency; see `integrations/amf-upstream/README.md`.
+This does not change the normal Mini Horizon 1.85, Terminal 1.89 or external-auth build pins.
 
 The launcher prefers the existing internal loopback pair 18792/18793 on
 fresh hosts and can use 18790/18791 when free. Existing bridge.json and

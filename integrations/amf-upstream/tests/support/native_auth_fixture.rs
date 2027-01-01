@@ -1,7 +1,7 @@
 //! Disposable native Auth and actual platform login custody for the existing
 //! one-listener fixture. No live accounts, no production enrollment.
 use super::{ROUTER, TENANT, current, now};
-use arcum_core::{Authority, Class, CreatePrincipal, Effect, FileRack, Rack, Role};
+use arcum_core::{Authority, Class, CoreError, CreatePrincipal, Effect, FileRack, Rack, Role};
 use mini_horizon_canonical_runtime::{
     gateway::{Identity, Principal},
     native_auth::{LoginConfig, NativeAuthIdentity, NativeLoginCustody, SESSION_ACTION},
@@ -37,6 +37,7 @@ pub struct NativeFixture {
     authority: Arc<Mutex<Authority>>,
     custody: Arc<NativeLoginCustody>,
     owner: Zeroizing<String>,
+    member_access: Zeroizing<String>,
     policy_id: String,
     subject_selector: String,
     resource: String,
@@ -190,10 +191,59 @@ impl NativeFixture {
             authority,
             custody,
             owner: Zeroizing::new(owner.access_token),
+            member_access: Zeroizing::new(login.access_token),
             policy_id: policy.id,
             subject_selector,
             resource,
         }
+    }
+
+    /// Drain only the disposable member's original logical Auth wake budget
+    /// with already authorized reads. Do not lower/raise limits, alter time,
+    /// suspend the principal or count a storage failure as budget exhaustion.
+    pub fn exhaust_member_wake_budget(&self) {
+        use mini_horizon_canonical_runtime::auth_session::CurrentAuthSessions;
+        assert!(self.custody.current(&self.pin).is_some());
+        let started = std::time::Instant::now();
+        // Resolve the exact current session repeatedly. Each canonical
+        // membership resolution preserves two logical wakes. Confirm the
+        // precise cause independently with an ordinary already authorized
+        // read against the same principal, not a mapped Gateway denial.
+        for _ in 0..16 {
+            let at = now();
+            assert!(at < self.expires, "member session expired instead of exhausting budget");
+            assert!(started.elapsed() < std::time::Duration::from_secs(60),
+                "wake window elapsed before exact budget refusal");
+            if self.identity.resolve(&self.pin, at).is_some() {
+                continue;
+            }
+            let mut authority = self.authority.lock().unwrap();
+            authority.set_resource(None);
+            authority.set_presentation(None);
+            authority.set_cert_proof(None);
+            match authority.authorize(&self.member_access, SESSION_ACTION, &self.resource) {
+                Err(CoreError::Switch { reason, .. }) if reason == "wake budget exhausted" => {
+                    println!("E5-NATIVE-AUTH-LOGICAL-WAKE-BUDGET-EXHAUSTED");
+                    return;
+                }
+                _ => panic!("native member refused for a reason other than exact logical wake budget"),
+            }
+        }
+        panic!("original logical wake budget was not exhausted");
+    }
+
+    /// Exercise real custody logout once, then independently check the local
+    /// binding is gone. Canonical revocation cannot be claimed if the issuer
+    /// exhausted its logical wake budget.
+    pub fn logout_after_budget_exhausted(&self) {
+        use mini_horizon_canonical_runtime::auth_session::CurrentAuthSessions;
+        assert!(self.custody.current(&self.pin).is_some());
+        assert!(!self.custody.logout([62; 32], &self.pin));
+        assert!(self.custody.current(&self.pin).is_some());
+        assert!(!self.custody.logout(BROWSER, &self.pin),
+            "canonical logout unexpectedly confirmed after exact budget refusal");
+        assert!(self.custody.current(&self.pin).is_none());
+        println!("E5-NATIVE-LOCAL-LOGOUT-CLOSED-CANONICAL-REVOCATION-UNCONFIRMED");
     }
 
     pub fn revoke_policy(&self) {
