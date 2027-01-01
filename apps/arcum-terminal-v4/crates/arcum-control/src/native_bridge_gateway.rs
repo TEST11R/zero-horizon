@@ -112,13 +112,18 @@ fn matching_service(c: &Value, b: &GatewayProviderBinding, p: &Value, n: u64) ->
             .as_u64()
             .is_some_and(|t| t > n && t <= c["expires"].as_u64().unwrap_or(0))
         && c["services"].as_array().is_some_and(|services| {
-            services.iter().any(|s| {
-                s["provider"] == b.kind.canonical_provider()
-                    && s["service"] == p["service"]
+            // The upstream call routes by service and operation. An existential
+            // provider match cannot disambiguate two destinations.
+            let mut routes = services.iter().filter(|s| {
+                s["service"] == p["service"]
                     && s["operations"]
                         .as_array()
                         .is_some_and(|ops| ops.iter().any(|op| op == &p["operation"]))
-            })
+            });
+            routes
+                .next()
+                .is_some_and(|s| s["provider"] == b.kind.canonical_provider())
+                && routes.next().is_none()
         })
 }
 pub(super) async fn catalog(
@@ -243,7 +248,15 @@ fn bound_record(
         .get_connector(ctx, id)
         .map_err(status)?
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !binding.enabled || record.enabled || record.provider != binding.kind.provider() {
+    if binding.id != id
+        || binding.ship != ctx.ship_id()
+        || record.id != id
+        || record.ship_id != binding.ship
+        || !binding.enabled
+        || record.enabled
+        || record.provider != binding.kind.provider()
+        || (!binding.kind.requires_secret() && record.secret_ref_id.is_some())
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     if binding.kind.requires_secret() {
@@ -260,6 +273,168 @@ fn bound_record(
     }
     Ok((binding, record))
 }
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// Application contribution to the canonical ProviderRequest payload only.
+// No HTTP receipt decoder, grant constructor, secret bytes or dispatch method.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultAction {
+    Test,
+    Invoke,
+}
+
+#[derive(PartialEq, Eq)]
+struct VaultIntent([u8; 32]);
+
+impl VaultIntent {
+    fn bind(
+        action: VaultAction,
+        pilot: Uuid,
+        binding: &GatewayProviderBinding,
+        record: &ConnectorRecord,
+        params: &Value,
+        at: u64,
+    ) -> Result<Self, AmfUpstreamError> {
+        use sha2::{Digest, Sha256};
+
+        let credential = record.secret_ref_id.ok_or(AmfUpstreamError::Denied)?;
+        let operation = params["operation"].as_str().ok_or(AmfUpstreamError::Denied)?;
+        let expiry = params["expires"].as_u64().ok_or(AmfUpstreamError::Denied)?;
+        if [binding.ship, pilot, binding.id, credential].iter().any(Uuid::is_nil)
+            || !binding.enabled
+            || binding.revision == 0
+            || !binding.kind.requires_secret()
+            || binding.id != record.id
+            || binding.ship != record.ship_id
+            || record.enabled
+            || record.provider != binding.kind.provider()
+            || record.endpoint_url.is_empty()
+            || record.endpoint_url.len() > 2048
+            || expiry <= at
+            || expiry.checked_mul(1000).is_none()
+            || operation.is_empty()
+            || operation.len() > 256
+            || (matches!(action, VaultAction::Test)
+                && !matches!(operation, "health" | "provider.health"))
+        {
+            return Err(AmfUpstreamError::Denied);
+        }
+        // Bound serialization even if a caller supplies oversized nested params.
+        // The validated catalogue pins and operation are included verbatim.
+        let mut buf = vec![0u8; 65_536];
+        let mut writer = std::io::Cursor::new(buf.as_mut_slice());
+        serde_json::to_writer(&mut writer, params).map_err(|_| AmfUpstreamError::InvalidRequest)?;
+        let len = writer.position() as usize;
+        let mut hash = Sha256::new();
+        hash.update(b"zero-horizon/gateway/v1/vault-intent");
+        hash.update([match action {
+            VaultAction::Test => 1u8,
+            VaultAction::Invoke => 2,
+        }]);
+        for id in [binding.ship, pilot, binding.id, credential] {
+            hash.update(id.as_bytes());
+        }
+        hash.update(binding.revision.to_be_bytes());
+        for part in [
+            binding.kind.canonical_provider().as_bytes(),
+            record.endpoint_url.as_bytes(),
+            &buf[..len],
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        Ok(Self(hash.finalize().into()))
+    }
+
+    // ssdb-grid cbcd25f0 reconcile_vault_provider_pending returns Blocked.
+    // Only the authority can bind the actual credential version, policy,
+    // placement, independently witnessed nonce and isolated DROID closure.
+    // Never accept a pending digest (even an exact match) as consumption.
+    fn refusal(&self, pending: Option<&Self>) -> AmfUpstreamError {
+        match pending {
+            Some(other) if other != self => AmfUpstreamError::Denied,
+            _ => AmfUpstreamError::Unavailable,
+        }
+    }
+}
+
+// Private projection of the existing AMF Request. No payload, URL, bearer,
+// Debug or wire decoder. Only the platform may resolve the Rack and version.
+// No canonical provider-use destination or supervised DROID effect exists yet.
+#[derive(PartialEq, Eq)]
+struct VaultEnvelope {
+    action: VaultAction,
+    ship: Uuid,
+    pilot: Uuid,
+    provider: Uuid,
+    credential: Uuid,
+    binding_revision: u64,
+    service: String,
+    operation: String,
+    revision: u64,
+    digest: String,
+    nonce: [u8; 16],
+    expires: u64,
+    intent: VaultIntent,
+}
+
+impl VaultEnvelope {
+    fn validate(
+        action: VaultAction,
+        principal: (Uuid, Uuid, u64),
+        binding: &GatewayProviderBinding,
+        record: &ConnectorRecord,
+        catalogue: &Value,
+        params: &Value,
+        at: u64,
+    ) -> Result<Self, AmfUpstreamError> {
+        use AmfUpstreamError::{Denied, InvalidRequest};
+        let (ship, pilot, session_end) = principal;
+        if ship != binding.ship || !matching_service(catalogue, binding, params, at) {
+            return Err(Denied);
+        }
+        let intent = VaultIntent::bind(action, pilot, binding, record, params, at)?;
+        // Match the upstream deny_unknown_fields Request without retaining its bytes.
+        let expires = params["expires"].as_u64().ok_or(InvalidRequest)?;
+        if expires > session_end {
+            return Err(Denied);
+        }
+        let payload = params["payload"].as_array().ok_or(InvalidRequest)?;
+        if params.as_object().map(|o| o.len()) != Some(7)
+            || payload.iter().any(|v| v.as_u64().is_none_or(|n| n > 255))
+        {
+            return Err(InvalidRequest);
+        }
+        let nonce: [u8; 16] =
+            serde_json::from_value(params["nonce"].clone()).map_err(|_| InvalidRequest)?;
+        if nonce == [0; 16] {
+            return Err(InvalidRequest);
+        }
+        Ok(Self {
+            action,
+            ship,
+            pilot,
+            provider: binding.id,
+            credential: record.secret_ref_id.ok_or(Denied)?,
+            binding_revision: binding.revision,
+            service: params["service"].as_str().ok_or(InvalidRequest)?.into(),
+            operation: params["operation"].as_str().ok_or(InvalidRequest)?.into(),
+            revision: params["revision"].as_u64().ok_or(InvalidRequest)?,
+            digest: params["digest"].as_str().ok_or(InvalidRequest)?.into(),
+            nonce,
+            expires,
+            intent,
+        })
+    }
+
+    // Equality is not a replay fence. Even an identical repeat cannot dispatch.
+    fn refusal(&self, pending: Option<&Self>) -> AmfUpstreamError {
+        if pending.is_some_and(|other| other != self) {
+            return AmfUpstreamError::Denied;
+        }
+        self.intent.refusal(pending.map(|other| &other.intent))
+    }
+}
+
 pub(super) async fn invoke(
     State(s): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
@@ -280,6 +455,17 @@ pub(super) async fn invoke(
         if !matching_service(&canonical, &binding, &q.params, n) {
             return Err(StatusCode::FORBIDDEN);
         }
+        // Avoid spending a Pilot approval on a call this transport cannot make.
+        if binding.kind.requires_secret() {
+            let intent = VaultEnvelope::validate(
+                VaultAction::Invoke, (ctx.ship_id(), ctx.user_id(), a.expires),
+                &binding, &record, &canonical, &q.params, n,
+            );
+            return Ok(error(match intent {
+                Ok(request) => request.refusal(None),
+                Err(e) => e,
+            }));
+        }
         let payload = json!({"provider_id":q.provider_id,"params":q.params});
         match automation::gate_ai(
             &s,
@@ -299,6 +485,7 @@ pub(super) async fn invoke(
             .as_u64()
             .ok_or(StatusCode::BAD_REQUEST)?;
         let result = fenced_provider_call(
+            binding.kind,
             || provider_current(&s, &a, &ctx, &binding, &record, deadline),
             || upstream(&s, &a, &ctx, "amf/call", q.params),
         );
@@ -340,13 +527,26 @@ fn provider_current(
     valid == Ok(true) && now().is_some_and(|at| at < deadline)
 }
 
+// A Vault MAC, catalogue match or RECORDER pending reservation cannot
+// substitute for witnessed consumption, isolated use and verified closure.
+// Generic AMF has no such response contract. Keep new kinds closed by default.
+fn generic_provider_route(kind: GatewayProviderKind) -> Result<(), AmfUpstreamError> {
+    if kind == GatewayProviderKind::LocalLlm && !kind.requires_secret() {
+        Ok(())
+    } else {
+        Err(AmfUpstreamError::Unavailable)
+    }
+}
+
 // A provider test crosses the existing canonical execution boundary too.
 // Check current local custody immediately before dispatch and independently
 // before disclosing the result. A denied/uncertain call is never retried.
 fn fenced_provider_call(
+    kind: GatewayProviderKind,
     mut current: impl FnMut() -> bool,
     call: impl FnOnce() -> Result<Value, AmfUpstreamError>,
 ) -> Result<Value, AmfUpstreamError> {
+    generic_provider_route(kind)?;
     if !current() {
         return Err(AmfUpstreamError::Denied);
     }
@@ -391,8 +591,19 @@ pub(super) async fn test_provider(
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        if binding.kind.requires_secret() {
+            let intent = VaultEnvelope::validate(
+                VaultAction::Test, (ctx.ship_id(), ctx.user_id(), a.expires),
+                &binding, &record, &canonical, &probe, n,
+            );
+            return Ok(error(match intent {
+                Ok(request) => request.refusal(None),
+                Err(e) => e,
+            }));
+        }
         let deadline = probe["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
         let result = fenced_provider_call(
+            binding.kind,
             || still_current(deadline),
             || upstream(&s, &a, &ctx, "amf/call", probe),
         );
@@ -451,6 +662,40 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_match_cannot_authorize_generic_vault_dispatch() {
+        for kind in [GatewayProviderKind::OpenAi, GatewayProviderKind::HuggingFace] {
+            let mut binding = GatewayProviderBinding {
+                id: Uuid::new_v4(),
+                ship: Uuid::new_v4(),
+                kind,
+                enabled: true,
+                revision: 1,
+            };
+            for operation in ["health", "provider.health", "ai.infer"] {
+                let mut catalogue = json!({
+                    "revision":7, "digest":"ab".repeat(32), "expires":100,
+                    "guard":"required_per_call", "anp_ready":false,
+                    "services":[{"service":"example", "provider":kind.canonical_provider(),
+                                 "operations":[operation]}]
+                });
+                let params = json!({"revision":7, "digest":"ab".repeat(32), "expires":90,
+                                    "service":"example", "operation":operation});
+                assert!(matching_service(&catalogue, &binding, &params, 50));
+                assert_eq!(
+                    fenced_provider_call(kind, || true, || panic!("unexpected dispatch")),
+                    Err(AmfUpstreamError::Unavailable)
+                );
+                catalogue["services"].as_array_mut().unwrap().push(json!({
+                    "service":"example", "provider":"ai.local-llm", "operations":[operation]
+                }));
+                binding.kind = GatewayProviderKind::LocalLlm;
+                assert!(!matching_service(&catalogue, &binding, &params, 50));
+                binding.kind = kind;
+            }
+        }
+    }
+
+    #[test]
     fn probe_never_dispatches_or_discloses_on_lost_current_custody() {
         use std::cell::Cell;
         for (checks, call_error, expected, expected_calls) in [
@@ -472,6 +717,7 @@ mod tests {
             let observed = Cell::new(0);
             let calls = Cell::new(0);
             let result = fenced_provider_call(
+                GatewayProviderKind::LocalLlm,
                 || {
                     let n = observed.get();
                     observed.set(n + 1);
@@ -493,6 +739,130 @@ mod tests {
                 }
             );
         }
+    }
+
+    fn vault_fixture() -> (GatewayProviderBinding, ConnectorRecord) {
+        let b = GatewayProviderBinding {
+            id: Uuid::new_v4(),
+            ship: Uuid::new_v4(),
+            kind: GatewayProviderKind::OpenAi,
+            enabled: true,
+            revision: 1,
+        };
+        let r = ConnectorRecord {
+            id: b.id,
+            ship_id: b.ship,
+            name: "lab".into(),
+            source: ConnectorSource::Custom,
+            provider: "openai".into(),
+            transport: ConnectorTransport::OpenAiCompatible,
+            endpoint_url: "https://api.openai.com/v1".into(),
+            secret_ref_id: Some(Uuid::new_v4()),
+            enabled: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        (b, r)
+    }
+
+    #[tokio::test]
+    async fn vault_envelope_refuses_repeats_and_crossed_scope_without_dispatch() {
+        let (b, r) = vault_fixture();
+        let pilot = Uuid::new_v4();
+        let catalogue = json!({
+            "revision":7, "digest":"ab".repeat(32), "expires":100,
+            "guard":"required_per_call", "anp_ready":false,
+            "services":[{"service":"fixture","provider":b.kind.canonical_provider(),
+                         "operations":["health"]}]
+        });
+        let p = json!({
+            "service":"fixture", "operation":"health", "expires":90,
+            "revision":7, "digest":"ab".repeat(32), "nonce":vec![1u8; 16],
+            "payload":b"fixture-private-marker".to_vec()
+        });
+        let bind = |action, principal, params: &Value| {
+            VaultEnvelope::validate(action, principal, &b, &r, &catalogue, params, 50)
+        };
+        let principal = (b.ship, pilot, 95);
+        for action in [VaultAction::Test, VaultAction::Invoke] {
+            let first = bind(action, principal, &p).unwrap();
+            let repeat = bind(action, principal, &p).unwrap();
+            assert_eq!(first.refusal(None), AmfUpstreamError::Unavailable);
+            assert_eq!(repeat.refusal(Some(&first)), AmfUpstreamError::Unavailable);
+            let response = error(first.refusal(None));
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 128).await.unwrap();
+            let result: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result, json!({"outcome":"unavailable","retryable":false}));
+            let other = bind(action, (b.ship, Uuid::new_v4(), 95), &p).unwrap();
+            assert_eq!(first.refusal(Some(&other)), AmfUpstreamError::Denied);
+            let mut changed = p.clone();
+            changed["payload"] = json!([42]);
+            let different = bind(action, principal, &changed).unwrap();
+            assert_eq!(first.refusal(Some(&different)), AmfUpstreamError::Denied);
+            assert!(bind(action, (Uuid::new_v4(), pilot, 95), &p).is_err());
+            assert!(bind(action, (b.ship, pilot, 89), &p).is_err());
+            for (key, value) in [
+                ("revision", json!(6)),
+                ("expires", json!(50)),
+                ("digest", Value::Null),
+                ("digest", json!("cd".repeat(32))),
+                ("nonce", json!(vec![0u8; 16])),
+                ("nonce", json!([1])),
+                ("payload", json!([256])),
+                ("extra", json!(true)),
+            ] {
+                let mut bad = p.clone();
+                bad[key] = value;
+                assert!(bind(action, principal, &bad).is_err());
+            }
+            let mut crossed = catalogue.clone();
+            crossed["services"][0]["provider"] = json!("another");
+            assert!(VaultEnvelope::validate(action, principal, &b, &r, &crossed, &p, 50).is_err());
+        }
+    }
+
+    #[test]
+    fn vault_intent_never_promotes_matching_or_crossed_pending_use() {
+        let (b, r) = vault_fixture();
+        let pilot = Uuid::new_v4();
+        let p = json!({"operation":"health","expires":90,"revision":7,"digest":"ab".repeat(32)});
+        let bind = |action, user, record: &ConnectorRecord, params: &Value| {
+            VaultIntent::bind(action, user, &b, record, params, 50)
+        };
+        let original = bind(VaultAction::Test, pilot, &r, &p).unwrap();
+        assert_eq!(original.refusal(None), AmfUpstreamError::Unavailable);
+        assert_eq!(original.refusal(Some(&original)), AmfUpstreamError::Unavailable);
+        let mut rotated = r.clone();
+        rotated.secret_ref_id = Some(Uuid::new_v4());
+        let mut redirected = r.clone();
+        redirected.endpoint_url.push_str("/other");
+        let mut changed = p.clone();
+        changed["revision"] = json!(8);
+        for other in [
+            bind(VaultAction::Invoke, pilot, &r, &p),
+            bind(VaultAction::Test, Uuid::new_v4(), &r, &p),
+            bind(VaultAction::Test, pilot, &rotated, &p),
+            bind(VaultAction::Test, pilot, &redirected, &p),
+            bind(VaultAction::Test, pilot, &r, &changed),
+        ] {
+            assert_eq!(original.refusal(Some(&other.unwrap())), AmfUpstreamError::Denied);
+        }
+        let mut crossed = r.clone();
+        crossed.ship_id = Uuid::new_v4();
+        assert!(bind(VaultAction::Test, pilot, &crossed, &p).is_err());
+        crossed.ship_id = b.ship;
+        crossed.secret_ref_id = None;
+        assert!(bind(VaultAction::Test, pilot, &crossed, &p).is_err());
+        assert!(VaultIntent::bind(VaultAction::Test, pilot, &b, &r, &p, 90).is_err());
+        changed["operation"] = json!("ai.infer");
+        assert!(bind(VaultAction::Test, pilot, &r, &changed).is_err());
+        changed["payload"] = json!("x".repeat(65_536));
+        assert!(matches!(
+            bind(VaultAction::Invoke, pilot, &r, &changed),
+            Err(AmfUpstreamError::InvalidRequest)
+        ));
     }
 
     #[test]
