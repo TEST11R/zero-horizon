@@ -1,0 +1,15 @@
+# AI work, NOT RELEASE, not independently reviewed by a human specialist.
+# Apply atop qualified Item 2 a8788aff04ff1fd02462805483362d3966226cb6.
+# Sibling mini-horizon-v2 checkout must be 74595c696b7f85d6a5d31eb18ebefcb93e0baa21.
+[workspace]
+
+[package]
+name = "sellxbuy-client-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+arcum-domain = { path = "../../apps/arcum-terminal-v4/crates/arcum-domain" }
+mini-horizon-v2 = { path = "../../../mini-horizon-v2" }
+uuid = "1"
