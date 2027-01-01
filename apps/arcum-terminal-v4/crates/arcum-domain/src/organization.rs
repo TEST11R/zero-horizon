@@ -185,11 +185,11 @@ fn expect_revision(actual: u64, expected: u64) -> Result<(), OrganizationError> 
         Err(OrganizationError::Stale)
     }
 }
-fn resource<'a>(
+fn resource(
     ship: Uuid,
-    resources: &'a [InventoryResource],
+    resources: &[InventoryResource],
     id: Uuid,
-) -> Result<&'a InventoryResource, OrganizationError> {
+) -> Result<&InventoryResource, OrganizationError> {
     resources
         .iter()
         .find(|r| r.id == id && r.ship_id == ship)
@@ -640,5 +640,39 @@ impl Organization {
             next.assignments,
             next.layouts,
         )
+    }
+}
+
+
+#[cfg(test)]
+mod resource_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn exact_ship_and_resource_identity_borrowed_without_copy() {
+        let ship = Uuid::new_v4();
+        let record = InventoryResource {
+            id: Uuid::new_v4(),
+            ship_id: ship,
+            resource_type: crate::inventory::ResourceType {
+                id: "server".into(),
+                version: 1,
+            },
+            name: "synthetic".into(),
+            revision: 1,
+        };
+        let records = std::slice::from_ref(&record);
+        assert!(std::ptr::eq(
+            resource(ship, records, record.id).unwrap(),
+            &record
+        ));
+        assert_eq!(
+            resource(Uuid::new_v4(), records, record.id),
+            Err(OrganizationError::Scope)
+        );
+        assert_eq!(
+            resource(ship, records, Uuid::new_v4()),
+            Err(OrganizationError::Scope)
+        );
     }
 }

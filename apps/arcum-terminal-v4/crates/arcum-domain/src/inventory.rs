@@ -201,7 +201,13 @@ mod tests {
         let b = r(s, ty("database"));
         let reg = HashSet::from([a.resource_type.clone()]);
         assert_eq!(
-            validate_inventory(s, &reg, &HashSet::new(), &[b.clone()], &[]),
+            validate_inventory(
+                s,
+                &reg,
+                &HashSet::new(),
+                std::slice::from_ref(&b),
+                &[]
+            ),
             Err(InventoryError::Unsupported)
         );
         let reg = HashSet::from([a.resource_type.clone(), b.resource_type.clone()]);
@@ -226,7 +232,7 @@ mod tests {
                 s,
                 &reg,
                 &HashSet::new(),
-                &[a.clone()],
+                std::slice::from_ref(&a),
                 &[e(s, a.id, b.id, RelationKind::Hosts)]
             ),
             Err(InventoryError::Scope)
