@@ -418,6 +418,28 @@ pub enum InvitationState {
 /// Default invitation TTL: 7 days (TBD: owner has not fixed exact expiry duration).
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Exact existing membership revision, never a grant or a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrewMemberPin {
+    pub membership_id: Uuid,
+    pub revision: u64,
+}
+
+/// Account RACK admission state for an issued invitation. The trusted store
+/// records and revalidates these pins under its current allocator fence.
+/// An older invitation without this state remains inspectable/revocable but
+/// cannot be accepted into the account-first membership model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrewInviteFence {
+    pub policy_revision: u64,
+    pub registrar_account_revision: u64,
+    pub registrar_membership: CrewMemberPin,
+    pub recipient_account_revision: u64,
+    pub recipient_membership: Option<CrewMemberPin>,
+}
+
 /// One-use, expiring Crew invitation issued by a Ship's Master (registrar) for an existing account.
 /// Invitations always grant `ShipRole::Crew` — never a second Master.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,6 +456,8 @@ pub struct CrewInvitation {
     #[serde(default)]
     pub decided_at: Option<u64>,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<CrewInviteFence>,
 }
 
 impl CrewInvitation {
@@ -468,6 +492,7 @@ impl CrewInvitation {
             expires_at,
             decided_at: None,
             revision: 1,
+            admission: None,
         })
     }
 
@@ -483,18 +508,35 @@ impl CrewInvitation {
         if self.rank != ShipRole::Crew {
             return Err(ShipError::Invalid);
         }
-        if self.state != InvitationState::Pending {
+        if self.state != InvitationState::Pending || now < self.created_at {
             return Err(ShipError::Stale);
         }
+        let next = self.revision.checked_add(1).ok_or(ShipError::Invalid)?;
         if self.is_expired(now) {
             self.state = InvitationState::Expired;
             self.decided_at = Some(now);
-            self.revision = self.revision.saturating_add(1);
+            self.revision = next;
             return Err(ShipError::Stale);
         }
         self.state = InvitationState::Accepted;
         self.decided_at = Some(now);
-        self.revision = self.revision.saturating_add(1);
+        self.revision = next;
+        Ok(())
+    }
+
+    /// Only the trusted account RACK, after current Master admission, may
+    /// persist this transition. A terminal state is never reopened.
+    pub fn revoke(&mut self, now: u64) -> Result<(), ShipError> {
+        if self.rank != ShipRole::Crew
+            || self.state != InvitationState::Pending
+            || now < self.created_at
+            || self.is_expired(now)
+        {
+            return Err(ShipError::Stale);
+        }
+        self.revision = self.revision.checked_add(1).ok_or(ShipError::Invalid)?;
+        self.state = InvitationState::Revoked;
+        self.decided_at = Some(now);
         Ok(())
     }
 }
@@ -505,6 +547,8 @@ pub enum CrewAuditAction {
     ShipCreated,
     InviteIssued,
     InviteAccepted,
+    InviteRevoked,
+    InviteExpired,
     CrewAssigned,
     CrewRevoked,
 }

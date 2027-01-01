@@ -265,6 +265,7 @@ pub fn user_router(service: Arc<AccountService>) -> Router {
         .route("/v4/accounts/me", get(me))
         .route("/v4/accounts/ships", post(create_ship))
         .route("/v4/accounts/ships/{ship_id}/invites", post(invite_crew))
+        .route("/v4/accounts/ships/{ship_id}/invites/{invitation_id}/revoke", post(revoke_invite))
         .route("/v4/accounts/invites/{invitation_id}/accept", post(accept_invite))
         .route("/v4/accounts/ships/{ship_id}/crew/assign", post(assign_crew))
         .route("/v4/accounts/ships/{ship_id}/crew/revoke", post(revoke_crew))
@@ -385,7 +386,7 @@ async fn login(
 }
 
 async fn me(State(svc): State<Arc<AccountService>>, headers: HeaderMap) -> Response {
-    let (account, _n) = match authenticate_user(&svc, &headers) {
+    let (account, n) = match authenticate_user(&svc, &headers) {
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
@@ -409,10 +410,10 @@ async fn me(State(svc): State<Arc<AccountService>>, headers: HeaderMap) -> Respo
             role: r,
         })
         .collect();
-    let pending_invites = svc
-        .store
-        .list_pending_invites_for_account(account.account_id)
-        .unwrap_or_default();
+    let pending_invites = match svc.store.list_pending_invites_for_account(account.account_id, n) {
+        Ok(invites) => invites,
+        Err(e) => return map_store_error(e).into_response(),
+    };
 
     (
         StatusCode::OK,
@@ -467,6 +468,9 @@ fn resolve_target_account_id(
     handle: Option<&str>,
 ) -> Result<Uuid, (StatusCode, Json<serde_json::Value>)> {
     if let Some(uid) = id {
+        if handle.is_some() || uid.is_nil() {
+            return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "supply one exact target" }))));
+        }
         return Ok(uid);
     }
     if let Some(h) = handle {
@@ -516,6 +520,24 @@ async fn invite_crew(
         Err(e) => return map_store_error(e).into_response(),
     };
     (StatusCode::CREATED, Json(json!({ "invitation": inv }))).into_response()
+}
+
+async fn revoke_invite(
+    State(svc): State<Arc<AccountService>>,
+    Path((ship_id, invitation_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Response {
+    if !origin_ok(&headers, &svc.origin) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "invalid origin" }))).into_response();
+    }
+    let (master, n) = match authenticate_user(&svc, &headers) {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    match svc.store.revoke_invite(ship_id, master.account_id, invitation_id, n) {
+        Ok(invitation) => (StatusCode::OK, Json(json!({ "invitation": invitation }))).into_response(),
+        Err(e) => map_store_error(e).into_response(),
+    }
 }
 
 async fn accept_invite(
@@ -615,34 +637,26 @@ async fn ship_crew(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let memberships = match svc.store.list_ship_memberships(ship_id) {
-        Ok(m) => m,
+    let view = match svc.store.current_crew_view(ship_id, actor.account_id) {
+        Ok(v) => v,
         Err(e) => return map_store_error(e).into_response(),
     };
-    if !memberships
-        .iter()
-        .any(|m| m.active && m.user_id == actor.account_id)
-    {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "not a ship member" })))
-            .into_response();
-    }
-    let ship = svc.store.get_ship(ship_id).ok().flatten();
-    let ship_type = ship.as_ref().and_then(|s| {
-        derive_ship_type(s.owned_server_count, s.rented_server_count, svc.ship_type_cfg)
-    });
-    let invites = svc.store.list_ship_invites(ship_id).unwrap_or_default();
-    let audit = svc.store.list_crew_audit(ship_id).unwrap_or_default();
-    (
+    let ship_type = derive_ship_type(
+        view.ship.owned_server_count, view.ship.rented_server_count, svc.ship_type_cfg,
+    );
+    let mut resp = (
         StatusCode::OK,
         Json(json!({
-            "ship": ship,
+            "ship": view.ship,
             "ship_type": ship_type,
-            "memberships": memberships,
-            "invites": invites,
-            "audit": audit
+            "viewer_role": view.viewer.role,
+            "memberships": view.memberships,
+            "invites": view.invites,
+            "audit": view.audit
         })),
-    )
-        .into_response()
+    ).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp
 }
 
 async fn registries(State(svc): State<Arc<AccountService>>) -> Response {
@@ -1079,6 +1093,37 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let bob_tok = bob_login["token"].as_str().unwrap().to_string();
+        // Exact invitation revocation through the actual in-process router.
+        let invite_uri = format!("/v4/accounts/ships/{ship_id}/invites");
+        let (st, extra) = send_json(&user_app, "POST", &invite_uri,
+            Some(&alice_tok), Some(ORIGIN),
+            Some(json!({"invited_handle":"bob.ai","ttl_secs":3600}))).await;
+        assert_eq!(st, StatusCode::CREATED);
+        let extra = extra["invitation"]["invitation_id"].as_str().unwrap();
+        let revoke_uri = format!("{invite_uri}/{extra}/revoke");
+        assert_eq!(send_json(&user_app, "POST", &revoke_uri, None, Some(ORIGIN), None).await.0,
+            StatusCode::UNAUTHORIZED);
+        assert_eq!(send_json(&user_app, "POST", &revoke_uri, Some(&alice_tok), Some("https://evil.example"), None).await.0,
+            StatusCode::FORBIDDEN);
+        assert_eq!(send_json(&user_app, "POST", &revoke_uri, Some(&bob_tok), Some(ORIGIN), None).await.0,
+            StatusCode::FORBIDDEN);
+        let (st, revoked) = send_json(&user_app, "POST", &revoke_uri,
+            Some(&alice_tok), Some(ORIGIN), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(revoked["invitation"]["state"], "revoked");
+        assert_eq!(send_json(&user_app, "POST", &revoke_uri, Some(&alice_tok), Some(ORIGIN), None).await.0,
+            StatusCode::FORBIDDEN);
+        assert_eq!(send_json(&user_app, "POST", &format!("/v4/accounts/invites/{extra}/accept"),
+            Some(&bob_tok), Some(ORIGIN), None).await.0, StatusCode::FORBIDDEN);
+        let crew_uri = format!("/v4/accounts/ships/{ship_id}/crew");
+        let (st, view) = send_json(&user_app, "GET", &crew_uri, Some(&alice_tok), None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(view["viewer_role"], "Master");
+        assert!(view["audit"].as_array().unwrap().iter().any(|e|
+            e["action"] == "invite_revoked" && e["invitation_id"] == extra));
+        assert_eq!(send_json(&user_app, "GET", &crew_uri, Some(&bob_tok), None, None).await.0,
+            StatusCode::FORBIDDEN);
+
 
         let (st, acc_res) = send_json(
             &user_app,

@@ -111,3 +111,10 @@ body[data-page=activity] #approval-history-panel{display:block}
 .p6-actions{display:flex;flex-wrap:wrap;gap:6px}
 .p6-secret{padding:10px;border:1px solid var(--gold);border-radius:8px;margin:10px 0;overflow-wrap:anywhere}
 .p6-secret code{display:block;margin:8px 0}
+
+
+/* Account management belongs to Ships, never the Terminal Marketplace.
+ * Activity only renders the independently authorized read-only event view. */
+#account-crew-panel,#account-crew-activity{display:none}
+body[data-page=ships] #account-crew-panel{display:block}
+body[data-page=activity] #account-crew-activity:not([hidden]){display:block}

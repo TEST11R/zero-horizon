@@ -13,8 +13,9 @@ use arcum_domain::{
     hanger::{Hanger, HangerApplication, HangerApprovalAudit, SellerEligibilityMethod},
     inventory::{seed_inventory_types, seed_network_types, InventoryTypeEntry, NetworkTypeEntry},
     ship::{
-        derive_ship_type, CrewAuditAction, CrewAuditEvent, CrewInvitation, InvitationState,
-        PilotKind, ShipMembership, ShipRecord, ShipRole, ShipType, ShipTypeConfig,
+        derive_ship_type, CrewAuditAction, CrewAuditEvent, CrewInvitation, CrewInviteFence,
+        CrewMemberPin, InvitationState, PilotKind, ShipContext, ShipMembership, ShipMemberships,
+        ShipRecord, ShipRole, ShipType, ShipTypeConfig,
         DEFAULT_INVITE_TTL_SECS,
     },
     zero_app_client::{
@@ -515,6 +516,16 @@ pub fn initialize_empty_accounts_rack(
         Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
         _ => Err(StoreError::Engine("accounts init outcome unknown".into())),
     }
+}
+
+/// One current account-RACK snapshot for the existing authenticated Crew view.
+/// No grant is created or implied by viewing membership and audit records.
+pub struct AccountCrewView {
+    pub ship: ShipRecord,
+    pub viewer: ShipMembership,
+    pub memberships: Vec<ShipMembership>,
+    pub invites: Vec<CrewInvitation>,
+    pub audit: Vec<CrewAuditEvent>,
 }
 
 #[derive(Clone)]
@@ -1019,33 +1030,162 @@ impl AccountStore {
         Ok((ship.value, st))
     }
 
+    fn active_account_at(&self, f: &Fence, user: Uuid) -> Result<Stored<Account>, StoreError> {
+        let account = self.rack.get::<Account>(f, &format!("@account/{user}"), ACCOUNT_KIND)?
+            .ok_or(StoreError::Denied)?;
+        account.value.validate().map_err(|_| StoreError::Denied)?;
+        account.value.ensure_active().map_err(|_| StoreError::Denied)?;
+        if account.value.account_id != user || account.value.revision != account.rev {
+            return Err(StoreError::Denied);
+        }
+        Ok(account)
+    }
+
+    fn active_ship_at(&self, f: &Fence, ship: Uuid) -> Result<Stored<ShipRecord>, StoreError> {
+        let record = self.rack.get::<ShipRecord>(f, &format!("@ship/{ship}"), SHIP_KIND)?
+            .ok_or(StoreError::Denied)?;
+        if record.value.ship_id != ship || ship.is_nil() || record.value.owner_account_id.is_nil()
+            || !record.value.active || record.value.revision != record.rev
+        {
+            return Err(StoreError::Denied);
+        }
+        Ok(record)
+    }
+
+    fn membership_at(
+        &self,
+        f: &Fence,
+        ship: Uuid,
+        user: Uuid,
+    ) -> Result<Option<Stored<ShipMembership>>, StoreError> {
+        let member = self.rack.get::<ShipMembership>(
+            f, &format!("@membership/{ship}/{user}"), MEMBERSHIP_KIND,
+        )?;
+        if member.as_ref().is_some_and(|m| {
+            let row = &m.value;
+            row.id.is_nil() || row.user_id != user || row.ship_id != ship || row.revision != m.rev
+        }) {
+            return Err(StoreError::Denied);
+        }
+        Ok(member)
+    }
+
     fn require_active_master(
         &self,
         f: &Fence,
         ship_id: Uuid,
         actor_account_id: Uuid,
     ) -> Result<(Account, ShipMembership), StoreError> {
-        let Some(actor) = self.rack.get::<Account>(
-            f,
-            &format!("@account/{actor_account_id}"),
-            ACCOUNT_KIND,
-        )?
-        else {
-            return Err(StoreError::Denied);
-        };
-        actor.value.ensure_active().map_err(|_| StoreError::Denied)?;
-        let Some(mem) = self.rack.get::<ShipMembership>(
-            f,
-            &format!("@membership/{ship_id}/{actor_account_id}"),
-            MEMBERSHIP_KIND,
-        )?
-        else {
-            return Err(StoreError::Denied);
-        };
-        if !mem.value.active || mem.value.role != ShipRole::Master {
+        let actor = self.active_account_at(f, actor_account_id)?;
+        let ship = self.active_ship_at(f, ship_id)?;
+        let mem = self.membership_at(f, ship_id, actor_account_id)?.ok_or(StoreError::Denied)?;
+        if ship.value.owner_account_id != actor_account_id || !mem.value.active
+            || mem.value.role != ShipRole::Master
+            || mem.value.pilot_kind != account_kind_to_pilot(actor.value.account_kind)
+        {
             return Err(StoreError::Denied);
         }
         Ok((actor.value, mem.value))
+    }
+
+    /// Independently supplied canonical Ship contexts must still match the
+    /// exact current account/Ship identities and membership revisions here.
+    /// This is readback only; it does not mint native membership, grants,
+    /// authentication, a policy revision, or a provider permit.
+    pub fn confirm_current_ai_crew(
+        &self,
+        master: &ShipContext,
+        crew: &ShipContext,
+    ) -> Result<(), StoreError> {
+        if master.ship_id() != crew.ship_id() || master.policy_revision() != crew.policy_revision()
+            || master.role() != ShipRole::Master || master.pilot_kind() != PilotKind::Human
+            || crew.role() != ShipRole::Crew || crew.pilot_kind() != PilotKind::AiAgent
+            || master.user_id() == crew.user_id() || master.membership_id() == crew.membership_id()
+        {
+            return Err(StoreError::Denied);
+        }
+        let f = self.rack.fence()?;
+        let (_, m) = self.require_active_master(&f, master.ship_id(), master.user_id())?;
+        let a = self.active_account_at(&f, crew.user_id())?;
+        let c = self.membership_at(&f, crew.ship_id(), crew.user_id())?.ok_or(StoreError::Denied)?;
+        if m.id != master.membership_id() || m.revision != master.membership_revision()
+            || m.pilot_kind != master.pilot_kind() || a.value.account_kind != AccountKind::Ai
+            || c.value.id != crew.membership_id() || c.value.revision != crew.membership_revision()
+            || c.value.role != ShipRole::Crew || c.value.pilot_kind != PilotKind::AiAgent || !c.value.active
+        {
+            return Err(StoreError::Denied);
+        }
+        self.rack.check(&f)
+    }
+
+    fn invitation_at(
+        &self,
+        f: &Fence,
+        invitation_id: Uuid,
+    ) -> Result<Stored<CrewInvitation>, StoreError> {
+        let inv = self.rack.get::<CrewInvitation>(
+            f, &format!("@invite/{invitation_id}"), INVITE_KIND,
+        )?.ok_or(StoreError::Missing)?;
+        let row = &inv.value;
+        if row.invitation_id != invitation_id || invitation_id.is_nil() || row.ship_id.is_nil()
+            || row.invited_account_id.is_nil() || row.invited_by_account_id.is_nil()
+            || row.invited_account_id == row.invited_by_account_id || row.rank != ShipRole::Crew
+            || row.revision != inv.rev || row.created_at == 0 || row.expires_at <= row.created_at
+            || (row.state == InvitationState::Pending) != row.decided_at.is_none()
+        {
+            return Err(StoreError::Denied);
+        }
+        Ok(inv)
+    }
+
+    fn member_pin(member: &ShipMembership) -> CrewMemberPin {
+        CrewMemberPin { membership_id: member.id, revision: member.revision }
+    }
+
+    fn persist_invitation_decision(
+        &self,
+        f: &Fence,
+        inv: &Stored<CrewInvitation>,
+        registrar: Uuid,
+        registrar_kind: PilotKind,
+        action: CrewAuditAction,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let audit = CrewAuditEvent {
+            event_id: Uuid::new_v4(),
+            ship_id: inv.value.ship_id,
+            action,
+            target_account_id: inv.value.invited_account_id,
+            registrar_account_id: registrar,
+            registrar_kind,
+            occurred_at: now,
+            invitation_id: Some(inv.value.invitation_id),
+        };
+        let row = Row::new(self.rack.scope, format!("@invite/{}", inv.value.invitation_id),
+            INVITE_KIND, &inv.value, inv.value.revision)?;
+        let audit = Row::new(self.rack.scope, format!("@crew-audit/{}", audit.event_id),
+            CREW_AUDIT_KIND, &audit, 1)?;
+        self.rack.commit(f, vec![(inv.row, inv.version, row)], vec![audit])
+    }
+
+    /// Current Master revokes an exact pending invitation in this Ship.
+    pub fn revoke_invite(
+        &self,
+        ship_id: Uuid,
+        master_account_id: Uuid,
+        invitation_id: Uuid,
+        now: u64,
+    ) -> Result<CrewInvitation, StoreError> {
+        let f = self.rack.fence()?;
+        let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
+        let mut inv = self.invitation_at(&f, invitation_id)?;
+        if inv.value.ship_id != ship_id {
+            return Err(StoreError::Denied);
+        }
+        inv.value.revoke(now).map_err(|_| StoreError::Denied)?;
+        self.persist_invitation_decision(&f, &inv, master_account_id,
+            account_kind_to_pilot(master.account_kind), CrewAuditAction::InviteRevoked, now)?;
+        Ok(inv.value)
     }
 
     /// Master invites an existing active account to join the Ship as Crew (one-use, expiring).
@@ -1058,29 +1198,34 @@ impl AccountStore {
         now: u64,
     ) -> Result<CrewInvitation, StoreError> {
         let f = self.rack.fence()?;
-        let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
-        let Some(target) = self.rack.get::<Account>(
-            &f,
-            &format!("@account/{invited_account_id}"),
-            ACCOUNT_KIND,
-        )?
-        else {
-            return Err(StoreError::Missing);
-        };
-        target.value.ensure_active().map_err(|_| StoreError::Denied)?;
-
+        let (master, master_member) = self.require_active_master(&f, ship_id, master_account_id)?;
+        let target = self.active_account_at(&f, invited_account_id)?;
+        let recipient = self.membership_at(&f, ship_id, invited_account_id)?;
+        if recipient.as_ref().is_some_and(|m| {
+            m.value.active || m.value.role != ShipRole::Crew
+                || m.value.pilot_kind != account_kind_to_pilot(target.value.account_kind)
+        }) {
+            return Err(StoreError::Conflict);
+        }
         let ttl = ttl_secs.unwrap_or(DEFAULT_INVITE_TTL_SECS);
         let registrar_kind = account_kind_to_pilot(master.account_kind);
-        let inv = CrewInvitation::issue(
+        let mut inv = CrewInvitation::issue(
             Uuid::new_v4(),
             ship_id,
             invited_account_id,
             master_account_id,
             registrar_kind,
             now,
-            now.saturating_add(ttl),
+            now.checked_add(ttl).ok_or(StoreError::Limit)?,
         )
         .map_err(|_| StoreError::Denied)?;
+        inv.admission = Some(CrewInviteFence {
+            policy_revision: self.rack.scope.policy_revision,
+            registrar_account_revision: master.revision,
+            registrar_membership: Self::member_pin(&master_member),
+            recipient_account_revision: target.value.revision,
+            recipient_membership: recipient.as_ref().map(|m| Self::member_pin(&m.value)),
+        });
 
         let audit = CrewAuditEvent {
             event_id: Uuid::new_v4(),
@@ -1118,35 +1263,48 @@ impl AccountStore {
         now: u64,
     ) -> Result<(CrewInvitation, ShipMembership), StoreError> {
         let f = self.rack.fence()?;
-        let Some(actor) = self.rack.get::<Account>(
-            &f,
-            &format!("@account/{actor_account_id}"),
-            ACCOUNT_KIND,
-        )?
-        else {
+        let actor = self.active_account_at(&f, actor_account_id)?;
+        let mut inv_stored = self.invitation_at(&f, invitation_id)?;
+        let inv = &inv_stored.value;
+        if inv.invited_account_id != actor_account_id || inv.state != InvitationState::Pending
+            || now < inv.created_at
+        {
             return Err(StoreError::Denied);
-        };
-        actor.value.ensure_active().map_err(|_| StoreError::Denied)?;
-
-        let Some(mut inv_stored) = self.rack.get::<CrewInvitation>(
-            &f,
-            &format!("@invite/{invitation_id}"),
-            INVITE_KIND,
-        )?
-        else {
-            return Err(StoreError::Missing);
-        };
-
-        inv_stored
-            .value
-            .accept(actor_account_id, now)
-            .map_err(|_| StoreError::Denied)?;
-
-        let ship_id = inv_stored.value.ship_id;
+        }
+        let admission = inv.admission.as_ref().ok_or(StoreError::Denied)?;
+        if admission.policy_revision != self.rack.scope.policy_revision
+            || admission.recipient_account_revision != actor.value.revision
+        {
+            return Err(StoreError::Denied);
+        }
+        let (master, master_member) = self.require_active_master(
+            &f, inv.ship_id, inv.invited_by_account_id,
+        )?;
+        if admission.registrar_account_revision != master.revision
+            || admission.registrar_membership != Self::member_pin(&master_member)
+            || inv.registrar_kind != account_kind_to_pilot(master.account_kind)
+        {
+            return Err(StoreError::Denied);
+        }
+        let ship_id = inv.ship_id;
         let mem_key = format!("@membership/{ship_id}/{actor_account_id}");
-        let existing_mem = self
-            .rack
-            .get::<ShipMembership>(&f, &mem_key, MEMBERSHIP_KIND)?;
+        let existing_mem = self.membership_at(&f, ship_id, actor_account_id)?;
+        if admission.recipient_membership != existing_mem.as_ref().map(|m| Self::member_pin(&m.value))
+            || existing_mem.as_ref().is_some_and(|m| {
+                m.value.active || m.value.role != ShipRole::Crew
+                    || m.value.pilot_kind != account_kind_to_pilot(actor.value.account_kind)
+            })
+        {
+            return Err(StoreError::Denied);
+        }
+        // An expired exact invitation is terminal and its denial is durable.
+        if inv_stored.value.accept(actor_account_id, now).is_err() {
+            if inv_stored.value.state == InvitationState::Expired {
+                self.persist_invitation_decision(&f, &inv_stored, master.account_id,
+                    account_kind_to_pilot(master.account_kind), CrewAuditAction::InviteExpired, now)?;
+            }
+            return Err(StoreError::Denied);
+        }
 
         let mut updates = Vec::new();
         let mut inserts = Vec::new();
@@ -1156,7 +1314,7 @@ impl AccountStore {
             format!("@invite/{invitation_id}"),
             INVITE_KIND,
             &inv_stored.value,
-            inv_stored.rev + 1,
+            inv_stored.value.revision,
         )?;
         updates.push((inv_stored.row, inv_stored.version, inv_row));
 
@@ -1168,13 +1326,13 @@ impl AccountStore {
                 m.value.active = true;
                 m.value.assigned_by = Some(inv_stored.value.invited_by_account_id);
                 m.value.assigned_by_kind = Some(inv_stored.value.registrar_kind);
-                m.value.revision = m.value.revision.saturating_add(1);
+                m.value.revision = m.value.revision.checked_add(1).ok_or(StoreError::Limit)?;
                 let row = Row::new(
                     self.rack.scope,
                     mem_key,
                     MEMBERSHIP_KIND,
                     &m.value,
-                    m.rev + 1,
+                    m.value.revision,
                 )?;
                 updates.push((m.row, m.version, row));
                 m.value
@@ -1231,39 +1389,30 @@ impl AccountStore {
         }
         let f = self.rack.fence()?;
         let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
-        let Some(target) = self.rack.get::<Account>(
-            &f,
-            &format!("@account/{target_account_id}"),
-            ACCOUNT_KIND,
-        )?
-        else {
-            return Err(StoreError::Missing);
-        };
-        target.value.ensure_active().map_err(|_| StoreError::Denied)?;
+        let target = self.active_account_at(&f, target_account_id)?;
 
         let registrar_kind = account_kind_to_pilot(master.account_kind);
         let mem_key = format!("@membership/{ship_id}/{target_account_id}");
-        let existing = self
-            .rack
-            .get::<ShipMembership>(&f, &mem_key, MEMBERSHIP_KIND)?;
+        let existing = self.membership_at(&f, ship_id, target_account_id)?;
 
         let mut updates = Vec::new();
         let mut inserts = Vec::new();
         let membership = match existing {
             Some(mut m) => {
-                if m.value.role == ShipRole::Master {
+                if m.value.active || m.value.role != ShipRole::Crew
+                    || m.value.pilot_kind != account_kind_to_pilot(target.value.account_kind) {
                     return Err(StoreError::Conflict);
                 }
                 m.value.active = true;
                 m.value.assigned_by = Some(master_account_id);
                 m.value.assigned_by_kind = Some(registrar_kind);
-                m.value.revision = m.value.revision.saturating_add(1);
+                m.value.revision = m.value.revision.checked_add(1).ok_or(StoreError::Limit)?;
                 let row = Row::new(
                     self.rack.scope,
                     mem_key,
                     MEMBERSHIP_KIND,
                     &m.value,
-                    m.rev + 1,
+                    m.value.revision,
                 )?;
                 updates.push((m.row, m.version, row));
                 m.value
@@ -1317,17 +1466,15 @@ impl AccountStore {
         let f = self.rack.fence()?;
         let (master, _) = self.require_active_master(&f, ship_id, master_account_id)?;
         let mem_key = format!("@membership/{ship_id}/{target_account_id}");
-        let Some(mut m) = self
-            .rack
-            .get::<ShipMembership>(&f, &mem_key, MEMBERSHIP_KIND)?
+        let Some(mut m) = self.membership_at(&f, ship_id, target_account_id)?
         else {
             return Err(StoreError::Missing);
         };
-        if m.value.role == ShipRole::Master {
+        if !m.value.active || m.value.role != ShipRole::Crew {
             return Err(StoreError::Denied);
         }
         m.value.active = false;
-        m.value.revision = m.value.revision.saturating_add(1);
+        m.value.revision = m.value.revision.checked_add(1).ok_or(StoreError::Limit)?;
 
         let registrar_kind = account_kind_to_pilot(master.account_kind);
         let audit = CrewAuditEvent {
@@ -1345,7 +1492,7 @@ impl AccountStore {
             mem_key,
             MEMBERSHIP_KIND,
             &m.value,
-            m.rev + 1,
+            m.value.revision,
         )?;
         let audit_row = Row::new(
             self.rack.scope,
@@ -1357,6 +1504,42 @@ impl AccountStore {
         self.rack
             .commit(&f, vec![(m.row, m.version, mem_row)], vec![audit_row])?;
         Ok(m.value)
+    }
+
+    pub fn current_crew_view(
+        &self,
+        ship_id: Uuid,
+        actor_account_id: Uuid,
+    ) -> Result<AccountCrewView, StoreError> {
+        let f = self.rack.fence()?;
+        let actor = self.active_account_at(&f, actor_account_id)?;
+        let ship = self.active_ship_at(&f, ship_id)?.value;
+        let viewer = self.membership_at(&f, ship_id, actor_account_id)?.ok_or(StoreError::Denied)?.value;
+        if !viewer.active || viewer.pilot_kind != account_kind_to_pilot(actor.value.account_kind) {
+            return Err(StoreError::Denied);
+        }
+        let memberships: Vec<_> = self.rack.list::<ShipMembership>(&f, MEMBERSHIP_KIND)?
+            .into_iter().filter(|m| m.value.ship_id == ship_id)
+            .map(|m| if m.value.revision == m.rev { Ok(m.value) } else { Err(StoreError::Denied) })
+            .collect::<Result<_,_>>()?;
+        let roster = ShipMemberships::validate(ship_id, self.rack.scope.policy_revision, memberships.clone())
+            .map_err(|_| StoreError::Denied)?;
+        let ctx = roster.select(actor_account_id).map_err(|_| StoreError::Denied)?;
+        if ctx.membership_id() != viewer.id || ctx.membership_revision() != viewer.revision
+            || ctx.role() != viewer.role || ctx.pilot_kind() != viewer.pilot_kind
+            || !memberships.iter().any(|m| m.active && m.role == ShipRole::Master && m.user_id == ship.owner_account_id)
+        {
+            return Err(StoreError::Denied);
+        }
+        let invites = self.rack.list::<CrewInvitation>(&f, INVITE_KIND)?.into_iter()
+            .filter(|i| i.value.ship_id == ship_id && (viewer.role == ShipRole::Master || i.value.invited_account_id == actor_account_id))
+            .map(|i| if i.value.revision == i.rev { Ok(i.value) } else { Err(StoreError::Denied) })
+            .collect::<Result<Vec<_>,_>>()?;
+        let mut audit: Vec<_> = self.rack.list::<CrewAuditEvent>(&f, CREW_AUDIT_KIND)?.into_iter()
+            .map(|r| r.value).filter(|e| e.ship_id == ship_id).collect();
+        audit.sort_by_key(|e| (e.occurred_at, e.event_id));
+        self.rack.check(&f)?;
+        Ok(AccountCrewView { ship, viewer, memberships, invites, audit })
     }
 
     pub fn list_ship_memberships(&self, ship_id: Uuid) -> Result<Vec<ShipMembership>, StoreError> {
@@ -1425,14 +1608,17 @@ impl AccountStore {
     pub fn list_pending_invites_for_account(
         &self,
         account_id: Uuid,
+        now: u64,
     ) -> Result<Vec<CrewInvitation>, StoreError> {
         let f = self.rack.fence()?;
+        self.active_account_at(&f, account_id)?;
         let all = self.rack.list::<CrewInvitation>(&f, INVITE_KIND)?;
         self.rack.check(&f)?;
         Ok(all
             .into_iter()
             .map(|r| r.value)
-            .filter(|i| i.invited_account_id == account_id && i.state == InvitationState::Pending)
+            .filter(|i| i.invited_account_id == account_id && i.state == InvitationState::Pending
+                && i.admission.is_some() && now >= i.created_at && !i.is_expired(now))
             .collect())
     }
 
@@ -2261,6 +2447,97 @@ mod tests {
         initialize_empty_accounts_rack(&registry, scope, &conn, true, 1_700_000_000).unwrap();
         let store = AccountStore::open(&registry, scope, &conn).unwrap();
         (store, dir)
+    }
+
+    #[test]
+    fn current_crew_invite_fences_and_terminal_audit_survive_reopen() {
+        let (store, dir) = test_store();
+        let now = 1_700_000_100;
+        let master = Uuid::new_v4();
+        let ai = Uuid::new_v4();
+        let unrelated = Uuid::new_v4();
+        let ship = Uuid::new_v4();
+        let other_ship = Uuid::new_v4();
+        for (id, kind, handle, level) in [
+            (master, AccountKind::Human, "owner.test", MembershipLevel::Lvl2),
+            (ai, AccountKind::Ai, "crew.ai", MembershipLevel::Lvl1),
+            (unrelated, AccountKind::Human, "outside.test", MembershipLevel::Lvl1),
+        ] {
+            store.register_account(id, kind, handle, handle, "fixture-only-password",
+                MembershipType::Subscription, level, now).unwrap();
+        }
+        store.create_ship(master, ship, "Crew lab", now).unwrap();
+        store.create_ship(master, other_ship, "Other lab", now).unwrap();
+        let revoked = store.invite_crew(ship, master, ai, Some(20), now+1).unwrap();
+        assert!(store.accept_invite(revoked.invitation_id, unrelated, now+2).is_err());
+        assert!(store.revoke_invite(other_ship, master, revoked.invitation_id, now+2).is_err());
+        assert!(store.revoke_invite(ship, ai, revoked.invitation_id, now+2).is_err());
+        assert_eq!(store.revoke_invite(ship, master, revoked.invitation_id, now+2).unwrap().state,
+            InvitationState::Revoked);
+        assert!(store.revoke_invite(ship, master, revoked.invitation_id, now+3).is_err());
+        assert!(store.accept_invite(revoked.invitation_id, ai, now+3).is_err());
+        let expired = store.invite_crew(ship, master, ai, Some(2), now+4).unwrap();
+        assert!(store.accept_invite(expired.invitation_id, ai, now+6).is_err());
+        let stale = store.invite_crew(ship, master, ai, Some(20), now+7).unwrap();
+        store.set_membership_level(master, unrelated, MembershipLevel::Lvl2,
+            MembershipType::Subscription, now+8).unwrap();
+        assert!(store.accept_invite(stale.invitation_id, ai, now+9).is_err());
+        let stale_membership = store.invite_crew(ship, master, ai, Some(20), now+10).unwrap();
+        let assigned = store.assign_crew(ship, master, ai, now+11).unwrap();
+        assert!(store.invite_crew(ship, master, ai, Some(20), now+12).is_err());
+        assert!(store.assign_crew(ship, master, ai, now+12).is_err());
+        let inactive = store.revoke_crew(ship, master, ai, now+12).unwrap();
+        assert!(!inactive.active);
+        assert!(store.accept_invite(stale_membership.invitation_id, ai, now+13).is_err());
+        let fresh = store.invite_crew(ship, master, ai, Some(20), now+14).unwrap();
+        let (_, active) = store.accept_invite(fresh.invitation_id, ai, now+15).unwrap();
+        assert_eq!(active.id, assigned.id);
+        assert_eq!(active.revision, inactive.revision+1);
+        assert_eq!(active.pilot_kind, PilotKind::AiAgent);
+        assert_eq!(active.role, ShipRole::Crew);
+        assert!(store.accept_invite(fresh.invitation_id, ai, now+16).is_err());
+        assert!(store.invite_crew(ship, ai, unrelated, Some(20), now+16).is_err());
+        assert!(store.revoke_crew(ship, master, master, now+16).is_err());
+        assert!(store.current_crew_view(other_ship, ai).is_err());
+        let crew = store.current_crew_view(ship, ai).unwrap();
+        assert_eq!(crew.viewer.id, active.id);
+        assert!(crew.invites.iter().all(|i| i.invited_account_id == ai));
+        let before = store.current_crew_view(ship, master).unwrap();
+        let native = ShipMemberships::validate(ship, 1, before.memberships.clone()).unwrap();
+        let native_master = native.select(master).unwrap();
+        let native_crew = native.select(ai).unwrap();
+        store.confirm_current_ai_crew(&native_master, &native_crew).unwrap();
+        assert!(store.confirm_current_ai_crew(&native_crew, &native_master).is_err());
+        let mut stale_roster = before.memberships.clone();
+        stale_roster.iter_mut().find(|m| m.user_id == ai).unwrap().revision -= 1;
+        let stale = ShipMemberships::validate(ship, 1, stale_roster).unwrap();
+        assert!(store.confirm_current_ai_crew(&native_master, &stale.select(ai).unwrap()).is_err());
+
+        assert_eq!(before.invites.iter().find(|i| i.invitation_id == expired.invitation_id).unwrap().state,
+            InvitationState::Expired);
+        assert!(before.audit.iter().any(|e| e.action == CrewAuditAction::InviteRevoked
+            && e.invitation_id == Some(revoked.invitation_id)));
+        assert!(before.audit.iter().any(|e| e.action == CrewAuditAction::InviteExpired
+            && e.invitation_id == Some(expired.invitation_id)));
+        let scope = store.rack.scope;
+        drop(store);
+        let conn = dir.join("db-accounts/apps/accounts/connection");
+        let endpoint = Endpoint::read(&conn).unwrap();
+        let route = RackRoute { scope, visibility: Visibility::Private,
+            protection: Protection::Protected, identity: RackIdentity::from_endpoint(&endpoint) };
+        let registry = RouteRegistry::validate_accounts_lab(vec![route]).unwrap();
+        let reopened = AccountStore::open(&registry, scope, &conn).unwrap();
+        let after = reopened.current_crew_view(ship, master).unwrap();
+        assert_eq!(after.memberships, before.memberships);
+        assert_eq!(after.invites, before.invites);
+        assert_eq!(after.audit, before.audit);
+        reopened.confirm_current_ai_crew(&native_master, &native_crew).unwrap();
+        reopened.revoke_crew(ship, master, ai, now+17).unwrap();
+        assert!(reopened.confirm_current_ai_crew(&native_master, &native_crew).is_err());
+        assert!(reopened.current_crew_view(ship, ai).is_err());
+        assert!(reopened.accept_invite(revoked.invitation_id, ai, now+18).is_err());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

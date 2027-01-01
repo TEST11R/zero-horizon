@@ -63,6 +63,32 @@ impl ShipRuntimeRegistry {
         catalog: &Catalog<'_>,
         expected: &AiEnrollment,
     ) -> Result<(), StoreError> {
+        self.confirm_ai_enrollment_inner(master, expected_fence, catalog, expected, None)
+    }
+
+    /// Account-first readback uses the independently current Ship authority
+    /// and existing exact native grant, then confirms matching Account RACK
+    /// membership on both sides of the native readback. This is not
+    /// cross-RACK admission, a grant writer, or a provisioned login.
+    pub fn confirm_account_ai_enrollment(
+        &self,
+        accounts: &crate::account_store::AccountStore,
+        master: &ShipContext,
+        expected_fence: u64,
+        catalog: &Catalog<'_>,
+        expected: &AiEnrollment,
+    ) -> Result<(), StoreError> {
+        self.confirm_ai_enrollment_inner(master, expected_fence, catalog, expected, Some(accounts))
+    }
+
+    fn confirm_ai_enrollment_inner(
+        &self,
+        master: &ShipContext,
+        expected_fence: u64,
+        catalog: &Catalog<'_>,
+        expected: &AiEnrollment,
+        accounts: Option<&crate::account_store::AccountStore>,
+    ) -> Result<(), StoreError> {
         let snap = self.snapshot(expected_fence)?;
         snap.domain
             .require_master(master)
@@ -71,6 +97,9 @@ impl ShipRuntimeRegistry {
             .domain
             .select(expected.user)
             .map_err(|_| StoreError::Denied)?;
+        if let Some(accounts) = accounts {
+            accounts.confirm_current_ai_crew(master, &pilot)?;
+        }
         let now = resolution_time()?;
         let grants = self.0.own_grants_at(&snap, &pilot, now)?;
         if !expected.matches(master, &pilot, &grants, now)
@@ -83,6 +112,10 @@ impl ShipRuntimeRegistry {
             return Err(StoreError::Denied);
         }
         self.rows().recheck(&snap)?;
+        if let Some(accounts) = accounts {
+            accounts.confirm_current_ai_crew(master, &pilot)?;
+            self.rows().recheck(&snap)?;
+        }
         let end = resolution_time()?;
         if end < now || end >= expected.grant.expires {
             return Err(StoreError::Denied);

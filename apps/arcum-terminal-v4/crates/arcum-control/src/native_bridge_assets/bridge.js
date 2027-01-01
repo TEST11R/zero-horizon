@@ -1457,7 +1457,16 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
 (function initZeroAppAccountPanel() {
   const statusEl = document.getElementById("acc-status");
   if (!statusEl) return;
-  let activeShipId = null;
+  let activeShipId = null, accountId = null, meGeneration = 0, crewGeneration = 0;
+
+  function clearCrewView() {
+    ++crewGeneration;
+    document.getElementById("acc-crew-list").textContent = "";
+    document.getElementById("acc-issued-invites").replaceChildren();
+    document.getElementById("account-crew-activity").hidden = true;
+    document.getElementById("acc-activity-ship").textContent = "";
+    document.getElementById("acc-activity-events").replaceChildren();
+  }
 
   function setStatus(msg) {
     statusEl.textContent = msg;
@@ -1480,9 +1489,16 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
   }
 
   async function refreshMe() {
+    const generation = ++meGeneration;
+    const previousAccount = accountId, previousShip = activeShipId;
+    accountId = null;
+    clearCrewView();
     try {
       const data = await api("GET", "/v4/accounts/me");
+      if (generation !== meGeneration) return;
       const acc = data.account || {};
+      if (!uuid(acc.account_id)) throw new Error("Invalid account identity");
+      accountId = acc.account_id;
       document.getElementById("acc-handle").textContent = (acc.handle || "—") + " (" + (acc.account_kind || "") + ")";
       document.getElementById("acc-role").textContent = data.role || "spectator";
       document.getElementById("acc-level").textContent = acc.membership_level || "—";
@@ -1494,12 +1510,10 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
         : "TBD";
       document.getElementById("acc-quotas").textContent = slots + " / " + storage;
 
-      const ships = data.ships || [];
-      if (ships.length > 0 && !activeShipId) {
-        activeShipId = ships[0].ship.ship_id;
-        const shipInput = document.getElementById("crew-ship-id");
-        if (shipInput && !shipInput.value) shipInput.value = activeShipId;
-      }
+      const ships = Array.isArray(data.ships) ? data.ships : [];
+      activeShipId = ships.some((s) => previousAccount === accountId && s.ship?.ship_id === previousShip)
+        ? previousShip : (ships[0]?.ship?.ship_id || null);
+      document.getElementById("crew-ship-id").value = activeShipId || "";
 
       const invBox = document.getElementById("acc-pending-invites");
       const invites = data.pending_invites || [];
@@ -1515,12 +1529,17 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
           btn.type = "button";
           btn.textContent = "Accept Invite";
           btn.addEventListener("click", async () => {
+            if (generation !== meGeneration || !uuid(inv.invitation_id)) return;
+            btn.disabled = true;
             try {
               await api("POST", "/v4/accounts/invites/" + inv.invitation_id + "/accept");
+              if (generation !== meGeneration) return;
               setStatus("Invitation accepted. You are now Crew.");
               await refreshMe();
             } catch (err) {
-              setStatus("Accept failed: " + err.message);
+              if (generation === meGeneration) setStatus("Accept failed: " + err.message);
+            } finally {
+              btn.disabled = false;
             }
           });
           row.appendChild(btn);
@@ -1529,19 +1548,82 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
       }
       if (activeShipId) await refreshCrew(activeShipId);
     } catch (_) {
-      // Not signed in with an account session yet.
+      if (generation !== meGeneration) return;
+      accountId = null;
+      activeShipId = null;
+      for (const id of ["acc-handle", "acc-role", "acc-level", "acc-quotas"]) {
+        document.getElementById(id).textContent = "—";
+      }
+      document.getElementById("crew-ship-id").value = "";
+      document.getElementById("acc-pending-invites").replaceChildren();
+      clearCrewView();
     }
   }
 
   async function refreshCrew(shipId) {
+    clearCrewView();
+    const generation = crewGeneration, expectedAccount = accountId;
+    if (!uuid(shipId) || !uuid(expectedAccount)) return;
+    const current = () => generation === crewGeneration && accountId === expectedAccount;
     const box = document.getElementById("acc-crew-list");
     try {
       const data = await api("GET", "/v4/accounts/ships/" + shipId + "/crew");
-      const members = data.memberships || [];
+      if (!current()) return;
+      const members = Array.isArray(data.memberships) ? data.memberships : [];
+      const actor = members.find((m) => m.user_id === expectedAccount && m.active === true && m.ship_id === shipId);
+      if (data.ship?.ship_id !== shipId || !actor || actor.role !== data.viewer_role) {
+        throw new Error("No verified current Crew view");
+      }
+      activeShipId = shipId;
       box.textContent = "Ship " + shipId + " (" + (data.ship_type || "no servers yet") + ") — Members: " +
         members.map((m) => m.user_id + " [" + m.role + (m.active ? "" : ", revoked") + "]").join(", ");
+
+      if (data.viewer_role === "Master") {
+        const issued = document.getElementById("acc-issued-invites");
+        for (const inv of (Array.isArray(data.invites) ? data.invites : [])) {
+          if (inv.ship_id !== shipId || inv.state !== "pending" || !uuid(inv.invitation_id)) continue;
+          const row = document.createElement("div");
+          row.textContent = "Pending invitation to " + inv.invited_account_id + " ";
+          const revoke = document.createElement("button");
+          revoke.type = "button";
+          revoke.textContent = "Revoke invitation";
+          revoke.addEventListener("click", async () => {
+            if (!current() || !window.confirm("Revoke this pending Crew invitation?")) return;
+            revoke.disabled = true;
+            try {
+              await api("POST", "/v4/accounts/ships/" + shipId + "/invites/" + inv.invitation_id + "/revoke");
+              if (!current()) return;
+              setStatus("Crew invitation revoked.");
+              await refreshCrew(shipId);
+            } catch (err) {
+              if (current()) setStatus("Revoke invitation failed: " + err.message);
+            } finally {
+              revoke.disabled = false;
+            }
+          });
+          row.appendChild(revoke);
+          issued.appendChild(row);
+        }
+      }
+
+      const events = document.getElementById("acc-activity-events");
+      for (const event of (Array.isArray(data.audit) ? data.audit : [])) {
+        if (event.ship_id !== shipId) continue;
+        const row = document.createElement("li");
+        row.textContent = String(event.action) + " · Target " + String(event.target_account_id) +
+          " · Registrar " + String(event.registrar_account_id) + " (" + String(event.registrar_kind) + ")" +
+          " · " + String(event.occurred_at);
+        events.appendChild(row);
+      }
+      if (!events.childElementCount) {
+        const row = document.createElement("li");
+        row.textContent = "No account/Crew events retained for this Ship.";
+        events.appendChild(row);
+      }
+      document.getElementById("acc-activity-ship").textContent = "Ship " + shipId;
+      document.getElementById("account-crew-activity").hidden = false;
     } catch (_) {
-      box.textContent = "";
+      if (current()) clearCrewView();
     }
   }
 
@@ -1624,5 +1706,9 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
   document.getElementById("btn-crew-assign").addEventListener("click", () => crewAction("assign"));
   document.getElementById("btn-crew-revoke").addEventListener("click", () => crewAction("revoke"));
 
+  document.getElementById("pages").addEventListener("click", (event) => {
+    const page = event.target.closest("button[data-page]")?.dataset.page;
+    if (page === "ships" || page === "activity") refreshMe();
+  });
   refreshMe();
 })();
