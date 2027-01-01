@@ -1,0 +1,8 @@
+[package]
+name="composed-client-a1"
+version="0.1.0"
+edition="2021"
+publish=false
+[dependencies]
+libssdb={path="/var/tmp/zh-phase8-final-stage.uKNoY64X/vendor-a1/libssdb",features=["client"]}
+sha2="=0.10.9"

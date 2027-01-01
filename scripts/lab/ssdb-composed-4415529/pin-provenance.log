@@ -1,0 +1,2 @@
+client-a1 exact revision a1bad442dc705457b856f17a1f7124bac0dcef78 vendor members 9 dependency delta only fixture [('composed-client-a1', '0.1.0')]
+client-amf exact revision 2e42809b6bc81d92618fc3add7f74e2e6f01724f vendor members 8 dependency delta only fixture [('composed-client-amf', '0.1.0')]

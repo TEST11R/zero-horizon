@@ -1,0 +1,10 @@
+Canonical branch work/stage-c-witnessed-provider-execution-20261230
+Selected 4415529fbfe93a3e628a506ffef3051b43932b70.
+GitHub compare: base 567fd0b7e0ce5907d56dad48084abc3c126775fc,
+ahead_by 1 / behind_by 0, only document checkpoint
+checkpoints/PHASE8-STAGE-C-SUPERVISOR-PLACEMENT-ERA-QUALIFICATION-2026-12-30.md added.
+Archive source 567fd0b code build tree 4af9524b3d2a84892662914613caf8a7ebf725bc.
+All 243 original manifest Git blob hashes/modes matched before and after
+build and test; no original file changed. The extra composed fixture is
+test-only. No actual selected commit object available in archive; no claim
+of local Git checkout or source modification to canonical branch.
