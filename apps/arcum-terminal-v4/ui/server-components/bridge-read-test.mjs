@@ -147,3 +147,30 @@ assert.equal(document.getElementById('workspace-state').textContent,'Signed devi
 assert.match(document.getElementById('observation').children.at(-1).textContent,/No fresh signed sample/);
 vm.runInContext("clearWork()",ctx);
 console.log('Signed observation expiry display checks passed.');
+
+// Optional root-filesystem capacity is only from the current signed heartbeat.
+// This display is not all disks, /data, a mount selector or billable capacity.
+const now=Math.floor(Date.now()/1000),GIB=1073741824;
+const rootfsView={resource:a,tools:[],server:{expires_at:now+200},visibility_expires:now+180,
+ observation:{observed_at:now,generation:1,kernel:'linux',architecture:'arm64',cpu_percent:null,
+ metrics:{logical_cpu_count:2,memory_total_bytes:8*GIB,memory_available_bytes:4*GIB,
+ load_milli:[10,20,30],uptime_seconds:60},disk:{total_bytes:8*GIB,available_bytes:3*GIB}}};
+const rootfsTile=()=>document.getElementById('observation').children
+ .find(e=>e.className==='metric-grid')?.children.find(e=>e.children[0]?.textContent==='Root filesystem (/)');
+function showRootfs(view){ctx.rootfsView=view;vm.runInContext("workspaceData=rootfsView;renderObservation('monitoring')",ctx);}
+showRootfs(rootfsView);
+assert.equal(rootfsTile().children[1].textContent,'3.00 GiB available / 8.00 GiB total');
+for(const disk of [undefined,null,{}, {total_bytes:0,available_bytes:0},
+ {total_bytes:8*GIB,available_bytes:-1},{total_bytes:8*GIB,available_bytes:9*GIB},
+ {total_bytes:'8589934592',available_bytes:0},{total_bytes:8*GIB,available_bytes:NaN},
+ {total_bytes:Number.MAX_SAFE_INTEGER+1,available_bytes:0}]){
+ showRootfs({...rootfsView,observation:{...rootfsView.observation,disk}});
+ assert.equal(rootfsTile().children[1].textContent,'Unavailable');
+}
+showRootfs({...rootfsView,observation:{...rootfsView.observation,disk:{total_bytes:8*GIB,available_bytes:0}}});
+assert.equal(rootfsTile().children[1].textContent,'0.00 GiB available / 8.00 GiB total');
+showRootfs({...rootfsView,observation:{...rootfsView.observation,observed_at:now-120}});
+assert.equal(rootfsTile(),undefined);
+assert.match(document.getElementById('observation').children.at(-1).textContent,/No fresh signed sample/);
+vm.runInContext("clearWork()",ctx);
+console.log('Optional signed root-filesystem display and expiry checks passed.');
