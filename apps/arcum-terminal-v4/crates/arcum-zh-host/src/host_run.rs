@@ -1,3 +1,4 @@
+use crate::inspection_log::{FailureClass, InspectionLog};
 use crate::provision::{load_keys, provision};
 use crate::runtime::{
     invoke_system_status, signed_observation, HostConfig, HostFileRuntime, HostTerminalRuntime,
@@ -349,44 +350,39 @@ fn platform_amf_client_for(
 }
 
 // IPC denial does not identify which policy or storage check failed. Keep
-// the 15s inspection cadence and all checks. Bound only the journal noise.
-fn inspection_log_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(300)) {
-        return false;
-    }
-    *last = Some(now);
-    true
-}
-
-#[test]
-fn inspection_denials_are_bounded() {
-    let mut last = None;
-    let start = std::time::Instant::now();
-    for i in 0..=600 {
-        assert_eq!(
-            inspection_log_due(&mut last, start + Duration::from_secs(i)),
-            i % 300 == 0
-        );
-    }
-}
-
+// the 15s cadence and every check; rate-limit only consecutive duplicate
+// denial logs, without hiding unrelated inspection/signing failures.
 fn publish_observations(cfg: HostConfig, bind: String) {
-    let mut last = None;
+    let mut log = InspectionLog::default();
     loop {
-        match invoke_system_status(&cfg).and_then(|status| signed_observation(&cfg, &status)) {
+        let sample = invoke_system_status(&cfg)
+            .map_err(|error| {
+                if error == "denied" {
+                    FailureClass::Denied
+                } else {
+                    FailureClass::InspectionFailed
+                }
+            })
+            .and_then(|status| {
+                signed_observation(&cfg, &status).map_err(|_| FailureClass::SigningFailed)
+            });
+        match sample {
             Ok(observation) => {
+                if let Some(suppressed) = log.signed_success() {
+                    eprintln!("arcum-zh-host: system inspection recovered (signed sample, duplicate denials suppressed: {suppressed})");
+                }
                 if let Err(err) = post_observation(&bind, &observation) {
                     eprintln!("arcum-zh-host: observation publish: {err}");
                 }
             }
-            Err(err) => {
-                if inspection_log_due(&mut last, std::time::Instant::now()) {
-                    let reason = if err == "denied" {
-                        "denied"
-                    } else {
-                        "inspection or signing failed"
+            Err(class) => {
+                if let Some(report) = log.failure(class, std::time::Instant::now()) {
+                    let reason = match report.class {
+                        FailureClass::Denied => "denied",
+                        FailureClass::InspectionFailed => "inspection failed",
+                        FailureClass::SigningFailed => "signing failed",
                     };
-                    eprintln!("arcum-zh-host: system inspection: {reason} (no observation sent, logging at most once per 300s)");
+                    eprintln!("arcum-zh-host: system inspection: {reason} (no observation sent, duplicate denials suppressed: {})", report.suppressed);
                 }
             }
         }
