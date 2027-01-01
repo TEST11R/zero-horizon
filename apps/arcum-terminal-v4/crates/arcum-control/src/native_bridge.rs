@@ -180,6 +180,7 @@ pub struct NativeBridge {
     commercial: Option<ShipCommercial>,
     vault: Option<arcum_store::vault::VaultStore>,
     radio: Option<arcum_store::radio::RadioStore>,
+    accounts: Option<Arc<crate::native_accounts::AccountService>>,
     connectors: Option<arcum_store::ship_authority::connectors::ShipConnectorStore>,
     observations: Option<Arc<crate::native_observation::Hub>>,
     files: Option<FileAccess>,
@@ -203,6 +204,7 @@ impl NativeBridge {
             commercial: None,
             vault: None,
             radio: None,
+            accounts: None,
             connectors: None,
             amf_upstream: None,
             observations: None,
@@ -221,6 +223,10 @@ impl NativeBridge {
     }
     pub fn with_radio(mut self, radio: arcum_store::radio::RadioStore) -> Self {
         self.radio = Some(radio);
+        self
+    }
+    pub fn with_accounts(mut self, accounts: Arc<crate::native_accounts::AccountService>) -> Self {
+        self.accounts = Some(accounts);
         self
     }
     pub fn with_connectors(
@@ -417,14 +423,20 @@ impl NativeBridge {
             .route("/v4/ship/blobs/{id}", get(get_ship_blob))
             .route("/v4/connectors", get(list_connectors))
             .route("/v4/terminal/orders", get(orders));
+        let accounts = self.accounts.clone();
         let state = Arc::new(self);
-        automation::routes(router)
+        let app = automation::routes(router)
             .route_layer(axum::middleware::from_fn(crate::pagination::paginate_lists))
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),
                 automation::record_existing_mutations,
             ))
-            .with_state(state)
+            .with_state(state);
+        if let Some(accounts) = accounts {
+            app.merge(crate::native_accounts::user_router(accounts))
+        } else {
+            app
+        }
     }
 }
 #[derive(Serialize)]

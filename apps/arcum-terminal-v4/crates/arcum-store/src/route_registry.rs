@@ -21,6 +21,10 @@ impl RouteRegistry {
         Self::validate_inner(routes, false, false, true, false)
     }
     /// Explicit lab-only radio routes (Purpose::Radio + Protection::Protected).
+    /// Explicit lab-only Zero App Client accounts routes (Purpose::ZeroAppAccounts + Protection::Protected).
+    pub fn validate_accounts_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
+        Self::validate_inner(routes, false, false, false, true)
+    }
     pub fn validate_radio_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
         Self::validate_inner(routes, false, false, false, true)
     }
@@ -45,7 +49,7 @@ impl RouteRegistry {
         }
         for (i, r) in routes.iter().enumerate() {
             let is_vault = vault && r.scope.purpose == Purpose::TenantCritical;
-            let is_radio = radio && r.scope.purpose == Purpose::Radio;
+            let is_radio = radio && matches!(r.scope.purpose, Purpose::Radio | Purpose::ZeroAppAccounts);
             let purpose_ok = r.scope.purpose == Purpose::TenantAuthority
                 || is_vault
                 || is_radio

@@ -355,3 +355,5 @@ pub mod native_terminal_unix;
 
 #[cfg(target_os = "linux")]
 pub mod native_peer_channel;
+
+pub mod native_accounts;

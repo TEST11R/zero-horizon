@@ -410,6 +410,8 @@ fn decode_membership(values: &[Scalar], ship: Uuid) -> Result<ShipMembership, St
         pilot_kind,
         active,
         revision,
+        assigned_by: None,
+        assigned_by_kind: None,
     })
 }
 
@@ -481,6 +483,8 @@ impl ShipAuthorityWriter {
                         pilot_kind: PilotKind::Human,
                         active: true,
                         revision: 1,
+                        assigned_by: None,
+                        assigned_by_kind: None,
                     },
                     None,
                     true,
