@@ -118,6 +118,24 @@ def directory(path):
         raise
 
 
+def stamp(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+            info.st_gid, info.st_nlink, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def identity(info):
+    return info.st_dev, info.st_ino
+
+
+def same_directory(path, fd):
+    current = directory(path)
+    try:
+        require(identity(os.fstat(current)) == identity(os.fstat(fd)))
+    finally:
+        os.close(current)
+
+
 def read(fd, name, limit):
     require(name not in ("", ".", "..") and "/" not in name)
     handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -125,8 +143,46 @@ def read(fd, name, limit):
         info = os.fstat(handle)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit)
         data = f.read(limit + 1)
-        require(len(data) == info.st_size)
+        require(len(data) == info.st_size
+                and stamp(os.fstat(handle)) == stamp(info)
+                and stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) == stamp(info))
         return data
+
+
+def private_parent(path):
+    fd = directory(path)
+    try:
+        info = os.fstat(fd)
+        require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700)
+        for ancestor in Path(path).parents:
+            st = ancestor.lstat()
+            require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid())
+                    and (not st.st_mode & 0o022 or st.st_mode & stat.S_ISVTX))
+        require(identity(Path(path).lstat()) == identity(info))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def private_write(fd, name, data, mode):
+    require(name not in ("", ".", "..") and "/" not in name)
+    handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     mode, dir_fd=fd)
+    with os.fdopen(handle, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fchmod(handle, mode)
+        os.fsync(handle)
+    require(read(fd, name, len(data)) == data)
+
+
+def private_members(fd, expected, modes):
+    require(set(os.listdir(fd)) == expected)
+    for name in expected:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == modes[name])
 
 
 def digest(data):
@@ -263,75 +319,126 @@ def verify_native_receipt(receipt, observed, profile="native-grid", *, require_p
 
 
 
-def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
+PROFILES = ("legacy", "native-grid", "native-witnessed-grid",
+            "native-witnessed-startup-grid", "native-witnessed-legacy-grid",
+            "native-witnessed-critical-fence-grid")
+
+
+def profile_members(profile):
+    require(profile in PROFILES)
+    if profile == "native-witnessed-critical-fence-grid":
+        return CRITICAL_FILES, CRITICAL_EXEC
+    if profile == "native-witnessed-legacy-grid":
+        return LEGACY_FILES, LEGACY_EXEC
+    return (FILES, EXEC) if profile == "legacy" else (NATIVE_FILES, NATIVE_EXEC)
+
+
+def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE,
+           profile="legacy", private_source=False, commit_pin=None, tree_pin=None):
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
-    require(profile in ("legacy", "native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
-    files = CRITICAL_FILES if profile == "native-witnessed-critical-fence-grid" else LEGACY_FILES if profile == "native-witnessed-legacy-grid" else NATIVE_FILES if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else FILES
-    executable = CRITICAL_EXEC if profile == "native-witnessed-critical-fence-grid" else LEGACY_EXEC if profile == "native-witnessed-legacy-grid" else NATIVE_EXEC if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else EXEC
+    require((commit_pin is None and tree_pin is None)
+            or (profile != "legacy" and valid_git_pin(commit_pin) and valid_git_pin(tree_pin)))
+    files, executable = profile_members(profile)
     names = set(os.listdir(src))
     required = files | {SIG, "SHA256SUMS"}
-    # Unsigned annotations are never copied or interpreted.
-    require(required <= names <= required | {SIG + ".b64", "SIGNATURE-NOTE.txt"})
+    modes = {name: 0o500 if name in executable else 0o400 for name in required | {"owner.pub"}}
+    source_info = os.fstat(src)
+    if private_source:
+        require(source_info.st_uid == os.geteuid()
+                and stat.S_IMODE(source_info.st_mode) == 0o700)
+        private_members(src, required | {"owner.pub"}, modes)
+    else:
+        # Unsigned annotations are never copied or interpreted.
+        require(required <= names <= required | {SIG + ".b64", "SIGNATURE-NOTE.txt"})
     keydir = directory(Path(public).parent)
     try:
         key = read(keydir, Path(public).name, 512)
     finally:
         os.close(keydir)
     require(digest(key) == KEY)
+    if private_source:
+        require(read(src, "owner.pub", 512) == key)
     sig = read(src, SIG, 64)
     manifest = read(src, "SHA256SUMS", 4096)
     require(len(sig) == 64 and digest(sig) == signature_pin and digest(manifest) == manifest_pin)
-    for name, data in (("owner.pub", key), (SIG, sig), ("SHA256SUMS", manifest)):
-        (dst / name).write_bytes(data)
-    der = subprocess.check_output(
-        ["/usr/bin/openssl", "pkey", "-pubin", "-in", "owner.pub", "-outform", "DER"],
-        cwd=dst, env={}, timeout=5, stderr=subprocess.DEVNULL)
-    require(len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100"))
-    require(digest(der[12:]) == RAW_KEY)
-    subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin",
-                    "-inkey", "owner.pub", "-rawin", "-in", "SHA256SUMS", "-sigfile", SIG],
-                   cwd=dst, env={}, check=True, timeout=5, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL)
-    lines = manifest.decode("ascii").splitlines()
-    require(len(lines) == len(files))
-    observed = {}
-    for name, line in zip(sorted(files), lines):
-        data = read(src, name, 32 << 20)
-        require(line == digest(data) + "  " + name)
-        path = dst / name
-        path.write_bytes(data)
-        require(path.read_bytes() == data)
-        path.chmod(0o500 if name in executable else 0o400)
-        observed[name] = digest(data)
-    if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"):
-        verify_native_receipt(json.loads((dst / "build-receipt.json").read_text()), observed,profile)
-    subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
-                   cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
+    # The destination is private, exclusive and empty. Use its descriptor
+    # throughout rather than reopening pathname members.
+    out = os.open(dst, DIR)
+    try:
+        out_info = os.fstat(out)
+        require(out_info.st_uid == os.geteuid()
+                and stat.S_IMODE(out_info.st_mode) == 0o700 and not os.listdir(out))
+        for name, data in (("owner.pub", key), (SIG, sig), ("SHA256SUMS", manifest)):
+            private_write(out, name, data, modes[name])
+        cwd = f"/proc/self/fd/{out}"
+        der = subprocess.check_output(
+            ["/usr/bin/openssl", "pkey", "-pubin", "-in", "owner.pub", "-outform", "DER"],
+            cwd=cwd, env={}, timeout=5, stderr=subprocess.DEVNULL)
+        require(len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100"))
+        require(digest(der[12:]) == RAW_KEY)
+        subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin",
+                        "-inkey", "owner.pub", "-rawin", "-in", "SHA256SUMS", "-sigfile", SIG],
+                       cwd=cwd, env={}, check=True, timeout=5, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        lines = manifest.decode("ascii").splitlines()
+        require(len(lines) == len(files))
+        observed = {}
+        for name, line in zip(sorted(files), lines):
+            data = read(src, name, 32 << 20)
+            h = digest(data)
+            require(line == h + "  " + name)
+            private_write(out, name, data, modes[name])
+            observed[name] = h
+        if profile != "legacy":
+            receipt = json.loads(read(out, "build-receipt.json", 65536))
+            verify_native_receipt(receipt, observed, profile)
+            if commit_pin is not None:
+                require(receipt.get("commit") == commit_pin and receipt.get("tree") == tree_pin)
+        # Membership cannot change silently during copying. Source bytes
+        # are not used again; all final checks are against the private copy.
+        require(set(os.listdir(src)) == names and stamp(os.fstat(src)) == stamp(source_info))
+        if private_source:
+            private_members(src, required | {"owner.pub"}, modes)
+        private_members(out, required | {"owner.pub"}, modes)
+        require(read(out, "owner.pub", 512) == key and read(out, SIG, 64) == sig
+                and read(out, "SHA256SUMS", 4096) == manifest)
+        subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
+                       cwd=cwd, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
+        require(identity(os.stat(dst, follow_symlinks=False)) == identity(out_info))
+        os.fsync(out)
+    finally:
+        os.close(out)
 
 
 def stage(source, parent, public=PUBLIC, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     # Both digests are supplied by independent current owner custody, not
     # derived from the candidate directory. The lab public-key pin is fixed.
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
-    out = directory(parent)
+    out = private_parent(parent)
     try:
         info = os.fstat(out)
-        require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0)
-        # Require a stable, trusted parent chain for later pathname consumers.
-        for ancestor in Path(parent).parents:
-            st = ancestor.lstat()
-            require(st.st_uid in (0, os.geteuid()) and
-                    (not st.st_mode & 0o022 or st.st_mode & stat.S_ISVTX))
         src = directory(source)
         try:
+            require(identity(os.fstat(src)) != identity(info))
             dst = Path(tempfile.mkdtemp(prefix=".pending-", dir=f"/proc/self/fd/{out}"))
+            first = dst.lstat()
             try:
                 verify(src, dst, public, manifest_pin=manifest_pin, signature_pin=signature_pin, profile=profile)
+                same_directory(source, src)
+                same_directory(parent, out)
+                require(identity(dst.lstat()) == identity(first))
                 final = "verified-era-lab-" + dst.name.split("-")[-1]
+                # The generated name is not a pre-existing destination.
+                require(final not in os.listdir(out))
                 os.rename(dst.name, final, src_dir_fd=out, dst_dir_fd=out)
-                return Path(parent) / final
+                os.fsync(out)
+                result = Path(parent) / final
+                require(identity(result.lstat()) == identity(first))
+                return result
             except BaseException:
-                shutil.rmtree(dst)
+                # Only clean the directory that this invocation created.
+                if dst.exists() and identity(dst.lstat()) == identity(first):
+                    shutil.rmtree(dst)
                 raise
         finally:
             os.close(src)
@@ -416,19 +523,25 @@ def candidate_check(path):
         os.close(fd)
 
 
-def current_candidate_check(path, manifest_pin, signature_pin, profile, *, public=PUBLIC):
+def current_candidate_check(path, manifest_pin, signature_pin, profile, *, public=PUBLIC,
+                            private_source=False, commit_pin=None, tree_pin=None):
     """Check the explicitly selected candidate, not a historical build."""
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
     require(profile in ("legacy", "native-grid", "native-witnessed-grid",
                         "native-witnessed-startup-grid", "native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
-    fd = directory(path)
+    fd = private_parent(path) if private_source else directory(path)
     try:
         require(digest(read(fd, "SHA256SUMS", 4096)) == manifest_pin)
         if SIG not in os.listdir(fd):
+            require(not private_source)
             return "signature missing; not qualified"
         with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
             verify(fd, Path(tmp), public, manifest_pin=manifest_pin,
-                   signature_pin=signature_pin, profile=profile)
+                   signature_pin=signature_pin, profile=profile,
+                   private_source=private_source, commit_pin=commit_pin, tree_pin=tree_pin)
+        same_directory(path, fd)
+        if private_source:
+            return "private staged signature and files reverified, lab only"
         return "signature and files verified, lab only"
     finally:
         os.close(fd)
@@ -606,7 +719,19 @@ def preflight(argv):
         p.add_argument("--" + arg)
     p.add_argument("--candidate-profile", choices=("legacy", "native-grid",
                    "native-witnessed-grid", "native-witnessed-startup-grid", "native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
+    p.add_argument("--private-staged-candidate", action="store_true",
+                   help="recheck only exact private staged bytes; never authorizes activation")
+    p.add_argument("--candidate-source-commit")
+    p.add_argument("--candidate-source-tree")
     args = p.parse_args(argv)
+    if args.private_staged_candidate:
+        if not (args.candidate and args.backup and args.backup_manifest_sha256
+                and args.candidate_profile != "legacy"
+                and valid_git_pin(args.candidate_source_commit)
+                and valid_git_pin(args.candidate_source_tree)):
+            p.error("private stage recheck requires independent source commit/tree and backup selection")
+    elif args.candidate_source_commit or args.candidate_source_tree:
+        p.error("source pins are for explicit private stage recheck only")
     if not exact_group(args.candidate, args.candidate_manifest_sha256,
                        args.candidate_signature_sha256, args.candidate_profile):
         p.error("candidate path, profile and both independent digest pins are required together")
@@ -618,7 +743,9 @@ def preflight(argv):
             p.error("invalid candidate digest pin")
         candidate = lambda: current_candidate_check(
             args.candidate, args.candidate_manifest_sha256,
-            args.candidate_signature_sha256, args.candidate_profile)
+            args.candidate_signature_sha256, args.candidate_profile,
+            private_source=args.private_staged_candidate,
+            commit_pin=args.candidate_source_commit, tree_pin=args.candidate_source_tree)
     else:
         candidate = lambda: candidate_check(CANDIDATE)
     if args.backup and not valid_pin(args.backup_manifest_sha256):

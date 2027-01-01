@@ -61,5 +61,18 @@ with tempfile.TemporaryDirectory() as tmp:
     path=bins/"zero-horizon-panel"; original=path.read_bytes();path.write_bytes(b"changed")
     reject(lambda:prepare(bad),bad);path.write_bytes(original)
     extra=bins/"unexpected";extra.touch();reject(lambda:prepare(bad),bad);extra.unlink()
+    # Hardlink refusal even for exact originally pinned bytes.
+    alias=root/"hardlink-source";os.link(path,alias)
+    reject(lambda:prepare(bad),bad);alias.unlink()
+    # A late member appearing after initial inventory cannot be omitted.
+    writer=p["prepare"].__globals__["v"]["private_write"]
+    def add_member(fd,name,data,mode):
+        writer(fd,name,data,mode)
+        if name=="SHA256SUMS": extra.write_bytes(b"late mutation")
+    p["prepare"].__globals__["v"]["private_write"]=add_member
+    try: reject(lambda:prepare(bad),bad)
+    finally:
+        p["prepare"].__globals__["v"]["private_write"]=writer
+        extra.unlink()
     path.unlink();path.symlink_to(root/"stage.log");reject(lambda:prepare(bad),bad)
     print("UNSIGNED-NATIVE-PACKAGE-PASS exact source/receipt, launcher and artifact hashes, stage result, no signature or execute bits; wrong pins/tamper/symlink refused")

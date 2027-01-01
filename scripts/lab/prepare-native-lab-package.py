@@ -32,10 +32,13 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
     require(output.parent.resolve(strict=True) == output.parent)
     require(not output.exists() and not output.is_symlink())
     require(output.parent != stage and not output.is_relative_to(stage))
-    parent = directory(output.parent)
+    parent = v["private_parent"](output.parent)
     stagefd = None
     binfd = None
+    result = None
     created = False
+    output_info = None
+    owned_output = Path(f"/proc/self/fd/{parent}") / output.name
     try:
         stagefd = directory(stage)
         parent_info = os.fstat(parent)
@@ -63,43 +66,46 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
         # executable until the independently signed profile is verified.
         os.mkdir(output.name, mode=0o700, dir_fd=parent)
         created = True
+        result = os.open(output.name, v["DIR"], dir_fd=parent)
+        output_info = os.fstat(result)
+        require(output_info.st_uid == os.geteuid()
+                and stat.S_IMODE(output_info.st_mode) == 0o700
+                and not os.listdir(result))
+        mode = 0o400 if profile == "native-grid" else 0o600
         observed = {}
         for name in sorted(executables):
             data = read(binfd, name, 32 << 20)
-            target = output / name
-            with target.open("xb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            target.chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid","native-witnessed-critical-fence-grid") else 0o400)
+            v["private_write"](result, name, data, mode)
             observed[name] = digest(data)
         v["verify_native_receipt"](receipt, observed, profile, require_provenance=True)
         for name, data in (("build-receipt.json", receipt_bytes), ("build.log", build_log)):
-            with (output / name).open("xb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            (output / name).chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid","native-witnessed-critical-fence-grid") else 0o400)
+            v["private_write"](result, name, data, mode)
             observed[name] = digest(data)
         require(set(observed) == files)
         manifest = "".join(observed[name] + "  " + name + "\n" for name in sorted(observed)).encode("ascii")
-        with (output / "SHA256SUMS").open("xb") as f:
-            f.write(manifest)
-            f.flush()
-            os.fsync(f.fileno())
-        (output / "SHA256SUMS").chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid","native-witnessed-critical-fence-grid") else 0o400)
-        result = directory(output)
-        try:
-            os.fsync(result)
-        finally:
-            os.close(result)
+        v["private_write"](result, "SHA256SUMS", manifest, mode)
+        expected = files | {"SHA256SUMS"}
+        v["private_members"](result, expected, dict.fromkeys(expected, mode))
+        require(read(result, "SHA256SUMS", 4096) == manifest)
+        for name, expected_hash in observed.items():
+            require(digest(read(result, name, 32 << 20)) == expected_hash)
+        require(set(os.listdir(stagefd)) == {"bin", "build-receipt.json"}
+                and set(os.listdir(binfd)) == executables)
+        v["same_directory"](stage, stagefd)
+        v["same_directory"](stage / "bin", binfd)
+        v["same_directory"](output.parent, parent)
+        v["same_directory"](output, result)
+        os.fsync(result)
         os.fsync(parent)
         return digest(manifest)
     except BaseException:
-        if created:
-            shutil.rmtree(output)
+        if (created and output_info is not None and owned_output.exists()
+                and v["identity"](owned_output.lstat()) == v["identity"](output_info)):
+            shutil.rmtree(owned_output)
         raise
     finally:
+        if result is not None:
+            os.close(result)
         if binfd is not None:
             os.close(binfd)
         if stagefd is not None:

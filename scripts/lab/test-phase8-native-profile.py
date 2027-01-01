@@ -60,6 +60,106 @@ with tempfile.TemporaryDirectory() as tmp:
     def native(m=m,s=s):return stage(source,root,pub,manifest_pin=m,signature_pin=s,profile="native-grid")
     verified=native()
     assert (verified/"ssdb").read_bytes()==(source/"ssdb").read_bytes()
+    # Point-of-use diagnostics must reverify the private staged copy,
+    # not reopen mutable candidate bytes or trust a staged public key.
+    check = v["current_candidate_check"]
+    def recheck(m_pin=m, s_pin=s, commit="a"*40, tree="b"*40,
+                path=verified, key=pub, profile="native-grid"):
+        return check(path, m_pin, s_pin, profile, public=key,
+                     private_source=True, commit_pin=commit, tree_pin=tree)
+    assert recheck() == "private staged signature and files reverified, lab only"
+    reject(lambda:recheck(commit="c"*40))
+    reject(lambda:recheck(tree="c"*40))
+    reject(lambda:recheck(m_pin="0"*64))
+    reject(lambda:recheck(s_pin="0"*64))
+    reject(lambda:recheck(path=source))
+    reject(lambda:recheck(profile="legacy"))
+    badkey=root/"bad.pub";badkey.write_bytes(b"not the pinned key")
+    reject(lambda:recheck(key=badkey))
+    alias=root/"stage-alias";alias.symlink_to(verified,target_is_directory=True)
+    reject(lambda:recheck(path=alias))
+    verified.chmod(0o750);reject(recheck);verified.chmod(0o700)
+    for name in ("ssdb",v["SIG"],"SHA256SUMS","owner.pub"):
+        path=verified/name; original=path.read_bytes()
+        mode=path.stat().st_mode & 0o777
+        path.chmod(0o600);path.write_bytes(bytes([original[0]^1])+original[1:])
+        path.chmod(mode);reject(recheck);path.chmod(0o600);path.write_bytes(original)
+        path.chmod(mode)
+        path.chmod(0o600);reject(recheck);path.chmod(mode)
+    extra=verified/"SIGNATURE-NOTE.txt";extra.write_bytes(b"not a staged member")
+    reject(recheck);extra.unlink()
+    victim=verified/"ssdb";original=victim.read_bytes();victim.unlink()
+    reject(recheck)
+    victim.symlink_to(source/"ssdb");reject(recheck);victim.unlink()
+    os.link(source/"ssdb",victim);reject(recheck);victim.unlink()
+    victim.write_bytes(original);victim.chmod(0o500)
+    assert recheck().startswith("private staged")
+    srcbytes=(source/"ssdb").read_bytes();(source/"ssdb").write_bytes(b"later shared mutation")
+    assert recheck().startswith("private staged")
+    reject(native);(source/"ssdb").write_bytes(srcbytes)
+
+    # Deterministic concurrent source mutations between signature staging
+    # and payload copying. Never patch production globals; isolated runpy
+    # module only. Exact added membership must be rejected, not ignored.
+    globals_v=v["verify"].__globals__
+    writer=globals_v["private_write"]
+    def mutate_payload(fd,name,data,mode):
+        writer(fd,name,data,mode)
+        if name=="SHA256SUMS":
+            (source/"ssdb").write_bytes(b"changed between verification and copy")
+    globals_v["private_write"]=mutate_payload
+    try: reject(native)
+    finally:
+        globals_v["private_write"]=writer
+        (source/"ssdb").write_bytes(srcbytes)
+    def add_member(fd,name,data,mode):
+        writer(fd,name,data,mode)
+        if name=="SHA256SUMS":
+            (source/"SIGNATURE-NOTE.txt").write_bytes(b"concurrently added")
+    globals_v["private_write"]=add_member
+    try: reject(native)
+    finally:
+        globals_v["private_write"]=writer
+        (source/"SIGNATURE-NOTE.txt").unlink()
+    detached=root/"detached-source"
+    def replace_source_path(fd,name,data,mode):
+        writer(fd,name,data,mode)
+        if name=="SHA256SUMS":
+            source.rename(detached)
+            source.symlink_to(detached,target_is_directory=True)
+    globals_v["private_write"]=replace_source_path
+    try: reject(native)
+    finally:
+        globals_v["private_write"]=writer
+        source.unlink()
+        detached.rename(source)
+    assert not list(root.glob(".pending-*"))
+    assert recheck().startswith("private staged")
+
+    # Same-byte path substitution at the reader's final identity check
+    # must be rejected even though a hash alone would not distinguish it.
+    sourcefd=v["directory"](source)
+    original_stat=os.stat
+    def substitute(name,*args,**kwargs):
+        if name=="ssdb" and kwargs.get("dir_fd")==sourcefd:
+            os.rename("ssdb","ssdb.old",src_dir_fd=sourcefd,dst_dir_fd=sourcefd)
+            (source/"ssdb").write_bytes(srcbytes)
+        return original_stat(name,*args,**kwargs)
+    os.stat=substitute
+    try: reject(lambda:v["read"](sourcefd,"ssdb",32 << 20))
+    finally:
+        os.stat=original_stat
+        os.close(sourcefd)
+        (source/"ssdb").unlink()
+        (source/"ssdb.old").rename(source/"ssdb")
+
+    # Diagnostic option does not accept incomplete source/backup selection.
+    # These parser failures occur before any historical artifact checks.
+    for args in (["--private-staged-candidate"],
+                 ["--candidate-source-commit","a"*40]):
+        try: v["preflight"](args)
+        except SystemExit as exc: assert exc.code==2
+        else: raise AssertionError("incomplete diagnostic selection accepted")
     reject(lambda:stage(source,root,pub,manifest_pin=m,signature_pin=s))
     reject(lambda:native("0"*64,s))
     p=source/"ssdb";original=p.read_bytes();p.write_bytes(b"tampered")
@@ -79,4 +179,4 @@ with tempfile.TemporaryDirectory() as tmp:
     receipt["artifacts"]["ssdb"]["sha256"]=digest((source/"ssdb").read_bytes())
     receipt["launcher_sha256"]["zero-horizon-panel"]="0"*64;m2,s2=sign();reject(lambda:native(m2,s2))
     assert not list(root.glob(".pending-*"))
-    print("NATIVE-PROFILE-SIGNATURE-PASS exact Ed25519 signature and checksums; profile, tamper, missing/extra, wrong features, receipt and activation refusal")
+    print("NATIVE-PROFILE-SIGNATURE-PASS exact Ed25519 signature/checksums; private-stage recheck, key/ref/membership/mode/link/path substitution and concurrent mutation refusal; wrong profile/features/receipt/activation refusal")
