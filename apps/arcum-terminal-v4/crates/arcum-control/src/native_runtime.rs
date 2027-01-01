@@ -81,6 +81,8 @@ struct VaultConfig {
 struct AccountsConfig {
     route: RackRoute,
     connection: PathBuf,
+    #[serde(default)]
+    legacy_mapping_required: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,6 +190,8 @@ struct Auth {
     ship: Uuid,
     origin: String,
     registry: ShipRuntimeRegistry,
+    accounts: Option<arcum_store::account_store::AccountStore>,
+    legacy_mapping_required: bool,
     recipient_verifier: Option<Arc<dyn RecipientIdentityVerifier>>,
     slots: Arc<tokio::sync::Semaphore>,
     login_slots: Arc<tokio::sync::Semaphore>,
@@ -310,7 +314,24 @@ impl Identity for Auth {
 
     fn verify_identity(&self, raw: &Self::Evidence) -> Result<Self::Subject, Self::Error> {
         let file: SessionFile = read_private(&self.path, 262144)?;
-        verify_sessions_for_ship(&file, self.ship, raw, now().ok_or_else(bad)?)
+        let account = verify_sessions_for_ship(&file, self.ship, raw, now().ok_or_else(bad)?)?;
+        if let (Some(current), Some(store)) = (&account, &self.accounts) {
+            let migrated = store.legacy_mapping_present().map_err(|_| bad())?;
+            if self.legacy_mapping_required && !migrated { return Ok(None); }
+            if migrated {
+                let member = match self.registry.select_member(current.user()) {
+                    Ok(member) => member,
+                    Err(StoreError::Denied | StoreError::Missing) => return Ok(None),
+                    Err(_) => return Err(bad()),
+                };
+                match store.verify_mapped_operator(&member) {
+                    Ok(()) => (),
+                    Err(StoreError::Denied | StoreError::Missing) => return Ok(None),
+                    Err(_) => return Err(bad()),
+                }
+            }
+        }
+        Ok(account)
     }
 }
 async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
@@ -984,6 +1005,11 @@ fn session_resolver(auth: Arc<Auth>) -> AmfSessionResolver {
             return None;
         }
         let member = auth.registry.select_member(account.user()).ok()?;
+        if let Some(store) = &auth.accounts {
+            let migrated = store.legacy_mapping_present().ok()?;
+            if auth.legacy_mapping_required && !migrated { return None; }
+            if migrated { store.verify_mapped_operator(&member).ok()?; }
+        }
         if member.ship_id() != auth.ship
             || member.user_id() != account.user()
             || now()? >= account.expires()
@@ -1235,11 +1261,19 @@ async fn serve_native_inner(
         .as_ref()
         .map(|c| crate::native_phase8_installer::Installer::load(c, &install_origin))
         .transpose()?;
+    let legacy_mapping_required = cfg.accounts.as_ref().is_some_and(|a| a.legacy_mapping_required);
+    if let Some(svc) = &accounts {
+        if svc.store.legacy_mapping_present().map_err(|_| bad())? != legacy_mapping_required {
+            return Err(bad());
+        }
+    }
     let auth = Arc::new(Auth {
         path: cfg.sessions,
         ship: scope.tenant,
         origin: cfg.https_origin,
         registry: registry.clone(),
+        accounts: accounts.as_ref().map(|svc| svc.store.clone()),
+        legacy_mapping_required,
         recipient_verifier: None,
         slots: Arc::new(tokio::sync::Semaphore::new(16)),
         login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1391,7 +1425,7 @@ mod login_reliability_tests {
         }).with_accounts(service);
         let auth = Arc::new(Auth {
             path: dir.join("nonexistent-operator-sessions.json"), ship, origin: origin.into(),
-            registry, recipient_verifier: None,
+            registry, accounts: None, legacy_mapping_required: false, recipient_verifier: None,
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
             login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         });
@@ -1424,6 +1458,99 @@ mod login_reliability_tests {
             let response = app.clone().oneshot(request("POST", path, serde_json::json!({}))).await.unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
+    }
+
+    #[cfg(not(feature = "native-grid"))]
+    #[tokio::test]
+    async fn legacy_operator_token_resolves_exact_mapped_account_and_current_master() {
+        use arcum_domain::{ship::{ShipMembership,ShipRole,PilotKind},zero_app_client::{
+            Account, AccountKind, AccountCredential, OperatorOnly, MembershipLevel, MembershipType, AccountStatus}};
+        use arcum_store::{account_store::{AccountStore, initialize_empty_accounts_rack, TABLE, FENCE},
+            mapper::{Protection, Visibility, RackIdentity},
+            ship_authority::{MEMBERSHIP_TABLE, bootstrap::{Bootstrap, initialize_empty_ship_lab}}};
+        use libssdb::client::{Endpoint, provision_local, Session, ScalarRef, Change, Operation};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use tower::ServiceExt;
+        use axum::body::Body;
+        use std::io::Write;
+        let dir=std::env::temp_dir().join(format!("t4-mapped-login-{}",Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        struct Lab(PathBuf);
+        impl Drop for Lab{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _lab=Lab(dir.clone());
+        let ship=Uuid::new_v4(); let platform=Uuid::new_v4();
+        let master=Uuid::new_v4(); let member_id=Uuid::new_v4();
+        let ship_conn=provision_local(&dir.join("ship"),"ship",&[(MEMBERSHIP_TABLE,6)]).unwrap();
+        let acc_conn=provision_local(&dir.join("accounts"),"accounts",&[(TABLE,6)]).unwrap();
+        let route=|tenant,purpose,path:&Path| RackRoute{scope:ScopeKey{tenant,purpose,policy_revision:1},
+            visibility:Visibility::Private,protection:Protection::Protected,
+            identity:RackIdentity::from_endpoint(&Endpoint::read(path).unwrap())};
+        let sr=route(ship,Purpose::TenantAuthority,&ship_conn);
+        let ar=route(platform,Purpose::ZeroAppAccounts,&acc_conn);
+        let routes=RouteRegistry::validate_bridge_accounts_lab(vec![sr,ar]).unwrap();
+        let at=now().unwrap();
+        initialize_empty_ship_lab(&routes,sr.scope,&ship_conn,Bootstrap{
+            master,membership:member_id,visibility_grant:Uuid::new_v4(),reason:Uuid::new_v4(),
+            now:at,visibility_expires:at+3600},true).unwrap();
+        initialize_empty_accounts_rack(&routes,ar.scope,&acc_conn,true,at).unwrap();
+        let store=AccountStore::open(&routes,ar.scope,&acc_conn).unwrap();
+        // Synthetic row fixture representing the separate signed-copy
+        // contract tested by arcum-store. Never called by production.
+        let account=Account{account_id:master,account_kind:AccountKind::Human,
+            handle:"legacy.fixture".into(),display_name:"Synthetic legacy".into(),
+            credential:AccountCredential::Legacy(OperatorOnly::OperatorToken),
+            membership_type:MembershipType::Subscription,membership_level:MembershipLevel::Lvl2,
+            created_at:at,status:AccountStatus::Active,deleted_at:None,ban_reason:None,banned_by:None,banned_at:None,revision:1};
+        let member=ShipMembership{id:member_id,user_id:master,ship_id:ship,role:ShipRole::Master,
+            pilot_kind:PilotKind::Human,active:true,revision:1,assigned_by:None,assigned_by_kind:None};
+        let owner=platform.to_string(); let account_key=format!("@account/{master}");
+        let member_key=format!("@membership/{ship}/{master}");
+        let receipt_key=format!("@legacy-copy/{platform}");
+        let account_value=serde_json::to_string(&account).unwrap();
+        let member_value=serde_json::to_string(&member).unwrap();
+        let receipt_value=serde_json::to_string(&"a".repeat(64)).unwrap();
+        let fence_values=[ScalarRef::Text(FENCE),ScalarRef::Text(&owner),ScalarRef::Text("FENCE"),
+            ScalarRef::Text("10"),ScalarRef::Text("V1"),ScalarRef::Integer(1)];
+        let account_values=[ScalarRef::Text(&account_key),ScalarRef::Text(&owner),ScalarRef::Text("ACCOUNT_V1"),
+            ScalarRef::Text(&account_value),ScalarRef::Text("V1"),ScalarRef::Integer(1)];
+        let member_values=[ScalarRef::Text(&member_key),ScalarRef::Text(&owner),ScalarRef::Text("MEMBERSHIP_V1"),
+            ScalarRef::Text(&member_value),ScalarRef::Text("V1"),ScalarRef::Integer(1)];
+        let receipt_values=[ScalarRef::Text(&receipt_key),ScalarRef::Text(&owner),ScalarRef::Text("LEGACY_COPY_V1"),
+            ScalarRef::Text(&receipt_value),ScalarRef::Text("V1"),ScalarRef::Integer(1)];
+        let table=Session::open(&acc_conn).unwrap().bind(TABLE).unwrap();
+        table.submit(*Uuid::new_v4().as_bytes(),&Operation::Commit{changes:&[
+            Change::Update{row:1,version:1,values:&fence_values},
+            Change::Insert{row:7,values:&account_values},Change::Insert{row:8,values:&member_values},
+            Change::Insert{row:9,values:&receipt_values}]}).unwrap();
+        let token=[21u8;32]; // synthetic operator bearer preserved in its legacy realm
+        let path=dir.join("operator-sessions.json");
+        let before=serde_json::to_vec(&serde_json::json!({"sessions":[
+            {"user":master,"ship":ship,"hash":token_hash(&token),"expires":at+3600,"active":true}]})).unwrap();
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).unwrap()
+            .write_all(&before).unwrap();
+        let registry=ShipRuntimeRegistry::open(&routes,sr.scope,&ship_conn).unwrap();
+        let origin="https://t4-legacy-fixture.invalid";
+        let auth=Arc::new(Auth{path:path.clone(),ship,origin:origin.into(),registry:registry.clone(),
+            accounts:Some(store.clone()),legacy_mapping_required:true,recipient_verifier:None,
+            slots:Arc::new(tokio::sync::Semaphore::new(2)),login_slots:Arc::new(tokio::sync::Semaphore::new(1))});
+        let resolved=auth.verify_identity(&token).unwrap().unwrap();
+        assert_eq!(resolved.user(),master);
+        assert!(auth.verify_identity(&[22u8;32]).unwrap().is_none());
+        let bridge=NativeBridge::new(registry,BridgeCatalog{types:HashSet::new(),relations:HashSet::new(),
+            tools:Vec::new(),issuers:Vec::new()}).with_accounts(Arc::new(crate::native_accounts::AccountService::new(store.clone(),origin.into())));
+        let app=operator_bridge_router(bridge,auth.clone());
+        let login_request=|| Request::builder().method("POST").uri("/v4/session")
+            .header(header::ORIGIN,origin).header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+            .body(Body::from(format!("token={}",hex::encode(token)))).unwrap();
+        let login=app.clone().oneshot(login_request()).await.unwrap();
+        assert_eq!(login.status(),StatusCode::SEE_OTHER);
+        assert!(login.headers()[header::SET_COOKIE].to_str().unwrap().starts_with("__Host-arcum-v4="));
+        assert_eq!(fs::read(&path).unwrap(),before);
+        assert!(store.login_with_credentials("legacy.fixture",&hex::encode(token),10,at).is_err());
+        store.ban_account(master,Uuid::new_v4(),Some("synthetic only".into()),at).unwrap();
+        assert!(auth.verify_identity(&token).unwrap().is_none());
+        assert_eq!(app.oneshot(login_request()).await.unwrap().status(),StatusCode::UNAUTHORIZED);
+        assert_eq!(fs::read(&path).unwrap(),before);
     }
 
     #[test]

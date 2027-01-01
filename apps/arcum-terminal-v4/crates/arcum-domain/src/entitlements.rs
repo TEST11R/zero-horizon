@@ -110,6 +110,18 @@ pub struct ShipEntitlements {
 }
 
 impl ShipEntitlements {
+    // Copy only: never rebuild an existing Ship from account defaults.
+    pub fn annotated_legacy_copy(&self) -> Result<Self, EntitlementError> {
+        self.validate()?;
+        let level = self.plan_tier.to_membership_level();
+        if self.membership_level.is_some_and(|old| old != level) {
+            return Err(EntitlementError::InvalidEntitlement);
+        }
+        let mut copy = self.clone();
+        copy.membership_level = Some(level);
+        Ok(copy)
+    }
+
     pub fn validate(&self) -> Result<(), EntitlementError> {
         if self.ship_id.is_nil() || self.updated_at == 0 {
             return Err(EntitlementError::InvalidEntitlement);
@@ -373,5 +385,33 @@ mod membership_migration_tests {
             .expect("lvl4");
         assert_eq!(l4.cloud_storage_quota_bytes, 200 * GIB);
         assert_eq!(l4.check_inventory_allowance(150), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod legacy_copy_tests {
+    use super::*;
+
+    #[test]
+    fn annotations_never_shrink_or_expand_quota_or_reset_usage() {
+        for (tier, level) in [
+            (PlanTier::BaseLocal, MembershipLevel::Lvl2),
+            (PlanTier::Standard10G, MembershipLevel::Lvl2),
+            (PlanTier::Level3Pro50G, MembershipLevel::Lvl3),
+        ] {
+            let mut source = tier.default_entitlements(Uuid::new_v4(), 100);
+            source.membership_level = None;
+            source.cloud_storage_used_bytes = source.cloud_storage_quota_bytes;
+            source.inventory_used = source.inventory_limit;
+            source.connector_request_limit_monthly += 1;
+            source.ai_token_limit_monthly += 1;
+            let mut copy = source.annotated_legacy_copy().unwrap();
+            assert_eq!(copy.membership_level, Some(level));
+            assert_eq!(copy.annotated_legacy_copy().unwrap(), copy);
+            copy.membership_level = None;
+            assert_eq!(copy, source);
+            copy.membership_level = Some(MembershipLevel::Lvl1);
+            assert!(copy.annotated_legacy_copy().is_err());
+        }
     }
 }

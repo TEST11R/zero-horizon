@@ -1562,16 +1562,33 @@ fn ensure_local_accounts_mounted(state: &Path, ids: &HostIds) -> Result<(), Stri
         initialize_empty_accounts_rack(&registry, route.scope, &connection, true, now())
             .map_err(|e| format!("accounts bootstrap: {e:?}"))?;
     }
-    AccountStore::open(&registry, route.scope, &connection)
+    let store = AccountStore::open(&registry, route.scope, &connection)
         .map_err(|e| format!("accounts reopen: {e:?}"))?;
+    let migrated = store.legacy_mapping_present().map_err(|e| format!("accounts mapping: {e:?}"))?;
     let expected = serde_json::json!({ "route": route, "connection": connection });
-    for config in [&bridge, &admin] {
-        if config.get("accounts").is_some_and(|mount| mount != &expected) {
-            return Err("accounts RACK mount mismatch".into());
+    let mut expected_bridge = expected.clone();
+    // A migrated copy is not an ordinary local install. Its separately
+    // approved staged configuration must require the mapping receipt;
+    // never infer activation from a writable RACK or auto-enable it.
+    let flag = bridge.get("accounts").and_then(|a| a.get("legacy_mapping_required"));
+    if migrated {
+        if flag != Some(&serde_json::Value::Bool(true)) {
+            return Err("migrated accounts require pinned mapping configuration".into());
         }
+        expected_bridge["legacy_mapping_required"] = true.into();
+    } else if flag.is_some() {
+        if flag != Some(&serde_json::Value::Bool(false)) {
+            return Err("required accounts mapping receipt absent".into());
+        }
+        expected_bridge["legacy_mapping_required"] = false.into();
+    }
+    if bridge.get("accounts").is_some_and(|mount| mount != &expected_bridge)
+        || admin.get("accounts").is_some_and(|mount| mount != &expected)
+    {
+        return Err("accounts RACK mount mismatch".into());
     }
     if bridge.get("accounts").is_none() {
-        bridge["accounts"] = expected.clone();
+        bridge["accounts"] = expected_bridge;
         replace_private_json(&bridge_path, &bridge)?;
     }
     if admin.get("accounts").is_none() {
@@ -1611,6 +1628,10 @@ mod tests {
             ensure_local_accounts_mounted(state, ids).unwrap();
             assert_eq!(read_admin_json(&state.join("bridge.json")).unwrap()["accounts"], *mount);
             assert_eq!(read_admin_json(&state.join("admin.json")).unwrap()["accounts"], *mount);
+            let mut crossed = bridge.clone();
+            crossed["accounts"]["legacy_mapping_required"] = true.into();
+            replace_private_json(&state.join("bridge.json"), &crossed).unwrap();
+            assert!(ensure_local_accounts_mounted(state, ids).is_err());
         });
     }
 

@@ -578,6 +578,47 @@ impl AccountStore {
         Ok(account)
     }
 
+    /// Read-only mapped legacy identity proof. The account Rack never issues
+    /// an operator token or grants workload access. Unmigrated empty profiles
+    /// keep their existing operator path; a migrated profile requires exact
+    /// current native membership identity and active operator-only account.
+    pub fn legacy_mapping_present(&self) -> Result<bool, StoreError> {
+        let f = self.rack.fence()?;
+        let receipt = self.rack.get::<String>(&f, &format!("@legacy-copy/{}", self.rack.scope.tenant),
+            "LEGACY_COPY_V1")?;
+        self.rack.check(&f)?;
+        if let Some(value) = receipt {
+            if value.value.len() != 64 || !value.value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StoreError::Decode);
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn verify_mapped_operator(&self, ctx: &arcum_domain::ship::ShipContext) -> Result<(), StoreError> {
+        use arcum_domain::zero_app_client::{AccountCredential, OperatorOnly};
+        let f = self.rack.fence()?;
+        let account = self.rack.get::<Account>(&f, &format!("@account/{}", ctx.user_id()), ACCOUNT_KIND)?
+            .ok_or(StoreError::Denied)?;
+        account.value.ensure_active().map_err(|_| StoreError::Denied)?;
+        if account.value.account_id != ctx.user_id()
+            || account.value.revision != account.rev
+            || account_kind_to_pilot(account.value.account_kind) != ctx.pilot_kind()
+            || !matches!(&account.value.credential, AccountCredential::Legacy(OperatorOnly::OperatorToken))
+        { return Err(StoreError::Denied); }
+        let membership = self.rack.get::<ShipMembership>(&f,
+            &format!("@membership/{}/{}", ctx.ship_id(), ctx.user_id()), MEMBERSHIP_KIND)?
+            .ok_or(StoreError::Denied)?;
+        let row = &membership.value;
+        if row.id != ctx.membership_id() || row.user_id != ctx.user_id() || row.ship_id != ctx.ship_id()
+            || row.role != ctx.role() || row.pilot_kind != ctx.pilot_kind() || !row.active
+            || row.revision != ctx.membership_revision() || membership.rev != row.revision
+        { return Err(StoreError::Denied); }
+        self.rack.check(&f)
+    }
+
     pub fn get_account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
         let f = self.rack.fence()?;
         let rec = self
@@ -680,6 +721,9 @@ impl AccountStore {
             return Err(StoreError::Denied);
         };
         acc.value.ensure_active().map_err(|_| StoreError::Denied)?;
+        if !matches!(&acc.value.credential, arcum_domain::zero_app_client::AccountCredential::Password(_)) {
+            return Err(StoreError::Denied);
+        }
         self.rack.check(&f)?;
         Ok((acc.value, sess.value))
     }
@@ -1616,6 +1660,581 @@ impl AccountStore {
     }
 }
 
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// Offline only. Entire bounded installation in one accounts transaction.
+// Inputs must come from the verified frozen manifest and a separately pinned,
+// seeded-only private destination. Never expose to HTTP or deserialize a plan.
+// No HTTP caller. Only the independently signed offline plan may apply.
+pub mod legacy_copy {
+    use super::*;
+    use arcum_domain::entitlements::ShipEntitlements;
+    use arcum_domain::zero_app_client::{AccountCredential, OperatorOnly, Lvl4StorageConfig};
+    use crate::mapper::RackRoute;
+    use std::path::PathBuf;
+    use std::collections::BTreeSet;
+
+    pub(super) struct CopyPlan<'a> {
+        pub destination: ScopeKey,
+        pub seed_version: u64,
+        pub seed_next: u64,
+        pub seed_created_at: u64,
+        pub origin_digest: [u8; 32],
+        pub accounts: &'a [Account],
+        pub ships: &'a [(ShipRecord, ShipEntitlements)],
+        pub members: &'a [ShipMembership],
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum OutcomeState {
+        Ready,
+        Exact,
+    }
+
+    impl CopyPlan<'_> {
+        pub fn annotations(&self) -> Result<Vec<ShipEntitlements>, StoreError> {
+            if self.ships.len() > 14 {
+                return Err(StoreError::Limit);
+            }
+            self.ships.iter().map(|(s, e)| {
+                if s.ship_id != e.ship_id {
+                    return Err(StoreError::Conflict);
+                }
+                e.annotated_legacy_copy().map_err(|_| StoreError::Denied)
+            }).collect()
+        }
+
+        fn rows(&self) -> Result<Vec<Row>, StoreError> {
+            let scope = self.destination;
+            if self.accounts.is_empty() || self.ships.is_empty()
+                || self.accounts.len() > 14 || self.ships.len() > 14
+                || self.members.len() > 14
+                || self.accounts.len() + self.ships.len() + self.members.len() > 14
+            {
+                return Err(StoreError::Limit);
+            }
+            if self.origin_digest == [0; 32] || self.seed_version != 1 || self.seed_next != 7 || self.seed_created_at == 0 {
+                return Err(StoreError::Denied);
+            }
+            let mut rows = Vec::new();
+            let mut handles = BTreeSet::new();
+            let mut ids = BTreeSet::new();
+            let mut owners = BTreeSet::new();
+            let mut links = BTreeSet::new();
+            let mut member_ids = BTreeSet::new();
+            for a in self.accounts {
+                a.validate().map_err(|_| StoreError::Denied)?;
+                if !matches!(&a.credential, AccountCredential::Legacy(OperatorOnly::OperatorToken))
+                    || !ids.insert(a.account_id) || !handles.insert(&a.handle)
+                    || !self.members.iter().any(|m| m.user_id == a.account_id)
+                {
+                    return Err(StoreError::Conflict);
+                }
+                rows.push(Row::new(scope, format!("@account/{}", a.account_id),
+                    ACCOUNT_KIND, a, a.revision)?);
+            }
+            for (ship, ent) in self.ships {
+                let mut masters = self.members.iter().filter(|m| {
+                    m.ship_id == ship.ship_id && m.active && m.role == ShipRole::Master
+                });
+                if !owners.insert(ship.ship_id) || ship.ship_id != ent.ship_id
+                    || ship.created_at == 0 || ship.name.trim().is_empty() || ship.name.len() > 80
+                    || masters.next().map(|m| m.user_id) != Some(ship.owner_account_id)
+                    || masters.next().is_some()
+                {
+                    return Err(StoreError::Conflict);
+                }
+                let annotated = ent.annotated_legacy_copy().map_err(|_| StoreError::Denied)?;
+                let owner = self.accounts.iter().find(|a| a.account_id == ship.owner_account_id)
+                    .ok_or(StoreError::Missing)?;
+                if Some(owner.membership_level) != annotated.membership_level {
+                    return Err(StoreError::Conflict);
+                }
+                if !owner.status.eq(&AccountStatus::Active) || ship.revision == 0 {
+                    return Err(StoreError::Conflict);
+                }
+                rows.push(Row::new(scope, format!("@ship/{}", ship.ship_id),
+                    SHIP_KIND, ship, ship.revision)?);
+                // A separate immutable annotation; the canonical commercial row
+                // and all usage/capacity fields remain exact and untouched.
+                rows.push(Row::new(scope, format!("@legacy-entitlement/{}", ship.ship_id),
+                    "LEGACY_ENTITLEMENT_V1", &annotated, ship.revision)?);
+            }
+            for m in self.members {
+                let a = self.accounts.iter().find(|a| a.account_id == m.user_id)
+                    .ok_or(StoreError::Missing)?;
+                if !owners.contains(&m.ship_id) || m.id.is_nil() || !member_ids.insert(m.id)
+                    || !links.insert((m.ship_id, m.user_id))
+                    || m.pilot_kind != account_kind_to_pilot(a.account_kind)
+                {
+                    return Err(StoreError::Conflict);
+                }
+                rows.push(Row::new(scope, format!("@membership/{}/{}", m.ship_id, m.user_id),
+                    MEMBERSHIP_KIND, m, m.revision)?);
+            }
+            if rows.len() > 14 { return Err(StoreError::Limit); }
+            rows.sort_by(|a, b| a.key.cmp(&b.key));
+            // One deterministic import receipt, never a fictional ShipCreated event.
+            let mut hash = Sha256::new();
+            hash.update(b"terminal/legacy-copy/v1");
+            hash.update(self.origin_digest);
+            hash.update(scope.tenant.as_bytes());
+            hash.update(scope.policy_revision.to_be_bytes());
+            hash.update(self.seed_version.to_be_bytes());
+            hash.update(self.seed_next.to_be_bytes());
+            hash.update(self.seed_created_at.to_be_bytes());
+            let mut annotations = self.annotations()?;
+            annotations.sort_by_key(|e| e.ship_id);
+            for ent in annotations {
+                let bytes = serde_json::to_vec(&ent).map_err(|_| StoreError::Decode)?;
+                hash.update((bytes.len() as u64).to_be_bytes());
+                hash.update(bytes);
+            }
+            for row in &rows {
+                hash.update((row.body.len() as u64).to_be_bytes());
+                hash.update(row.body.as_bytes());
+            }
+            let receipt = hex::encode(hash.finalize());
+            rows.push(Row::new(scope, format!("@legacy-copy/{}", scope.tenant),
+                "LEGACY_COPY_V1", &receipt, 1)?);
+            if rows.iter().map(|r| r.body.len()).sum::<usize>() > 8192 {
+                return Err(StoreError::Limit);
+            }
+            Ok(rows)
+        }
+
+        fn inspect(&self, rack: &AccountRack, rows: &[Row]) -> Result<(Fence, OutcomeState), StoreError> {
+            if rack.scope != self.destination {
+                return Err(StoreError::Denied);
+            }
+            let f = rack.fence()?;
+            let exact = f.version == self.seed_version.checked_add(1).ok_or(StoreError::Limit)?
+                && f.next == self.seed_next.checked_add(rows.len() as u64).ok_or(StoreError::Limit)?;
+            if !exact && (f.version != self.seed_version || f.next != self.seed_next) {
+                return Err(StoreError::Conflict);
+            }
+            let owner = rack.scope.tenant.to_string();
+            let next = f.next.to_string();
+            let rev = i64::try_from(rack.scope.policy_revision).map_err(|_| StoreError::Limit)?;
+            let mut expected = vec![(FENCE_ROW, f.version, vec![
+                Scalar::Text(FENCE.into()), Scalar::Text(owner.clone()), Scalar::Text("FENCE".into()),
+                Scalar::Text(next), Scalar::Text("V1".into()), Scalar::Integer(rev)
+            ])];
+            let mut seeds = Vec::new();
+            for entry in seed_inventory_types(self.seed_created_at) {
+                seeds.push(Row::new(rack.scope, format!("@inv-type/{}", entry.inventory_type_id),
+                    INV_TYPE_KIND, &entry, 1)?);
+            }
+            for entry in seed_network_types(self.seed_created_at) {
+                seeds.push(Row::new(rack.scope, format!("@net-type/{}", entry.network_type_id),
+                    NET_TYPE_KIND, &entry, 1)?);
+            }
+            let cells = |r: &Row| vec![Scalar::Text(r.key.clone()), Scalar::Text(r.owner.clone()),
+                Scalar::Text(r.kind.clone()), Scalar::Text(r.body.clone()), Scalar::Text("V1".into()),
+                Scalar::Integer(r.revision)];
+            for (i, row) in seeds.iter().enumerate() {
+                expected.push((2 + i as u64, 1, cells(row)));
+            }
+            if exact {
+                for (i, row) in rows.iter().enumerate() {
+                    expected.push((self.seed_next + i as u64, 1, cells(row)));
+                }
+            }
+            // Whole-table ordered projection, bounded singleton pages. Detect
+            // extra/crossed rows, including rows outside the expected allocator.
+            let table = rack.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+            let mut after = None;
+            let mut count = 0;
+            loop {
+                rack.admit()?;
+                let page = table.projection_page(*Uuid::new_v4().as_bytes(),
+                    &[0, 1, 2, 3, 4, 5], after, 1).map_err(engine)?;
+                if page.rows.len() > 1 { return Err(StoreError::Conflict); }
+                for actual in &page.rows {
+                    let Some((id, version, values)) = expected.get(count) else {
+                        return Err(StoreError::Conflict);
+                    };
+                    if actual.row != *id || actual.version != *version || &actual.values != values {
+                        return Err(StoreError::Conflict);
+                    }
+                    count += 1;
+                }
+                match page.next_after {
+                    None => break,
+                    Some(cursor) if page.rows.last().is_some_and(|r| r.row == cursor)
+                        && after.is_none_or(|old| old < cursor) && count <= expected.len() => after = Some(cursor),
+                    _ => return Err(StoreError::Conflict),
+                }
+            }
+            if count != expected.len() { return Err(StoreError::Conflict); }
+            let records = rack.session.bind("records").map_err(|_| StoreError::Contract)?;
+            rack.admit()?;
+            let empty = records.projection_page(*Uuid::new_v4().as_bytes(), &[0,1], None, 1).map_err(engine)?;
+            if !empty.rows.is_empty() || empty.next_after.is_some() {
+                return Err(StoreError::Conflict);
+            }
+            rack.check(&f)?;
+            Ok((f, if exact { OutcomeState::Exact } else { OutcomeState::Ready }))
+        }
+
+        pub fn reconcile(&self, store: &AccountStore) -> Result<OutcomeState, StoreError> {
+            self.inspect(&store.rack, &self.rows()?).map(|(_, state)| state)
+        }
+
+        pub fn apply_once(&self, store: &AccountStore) -> Result<OutcomeState, StoreError> {
+            let rows = self.rows()?;
+            let (f, state) = self.inspect(&store.rack, &rows)?;
+            if state == OutcomeState::Exact {
+                return Ok(state);
+            }
+            let result = store.rack.commit(&f, vec![], rows);
+            finish(result, || self.reconcile(store))
+        }
+    }
+
+    // Existing independent lab owner public-key digest; exactly the same
+    // trust pin as the frozen-origin and native-stage verifiers. Not a secret.
+    const OWNER_RAW_KEY_SHA256: &str = "0f9442f3f967dd995eaf787556c345c46a605da3ed67ec325f4eefa08e126700";
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SignedPlan {
+        format: String,
+        source_manifest_sha256: [u8; 32],
+        source_category_digest: [u8; 32],
+        source_generation: u64,
+        source_expiry_ms: u64,
+        issued_ms: u64,
+        expires_ms: u64,
+        source_replica: PathBuf,
+        source_origin: PathBuf,
+        destination_root: PathBuf,
+        destination_connection: PathBuf,
+        connection_sha256: [u8; 32],
+        destination: RackRoute,
+        seed_version: u64,
+        seed_next: u64,
+        seed_created_at: u64,
+        accounts: Vec<Account>,
+        ships: Vec<(ShipRecord, ShipEntitlements)>,
+        members: Vec<ShipMembership>,
+    }
+
+    /// Independently signed, frozen-source/placement-bound offline copy plan.
+    /// Constructor verifies the exact immutable plan bytes and existing lab key.
+    pub struct VerifiedCopyPlan {
+        plan: SignedPlan,
+        digest: [u8; 32],
+    }
+
+    fn clean_path(path: &Path) -> bool {
+        path.is_absolute() && path != Path::new("/")
+            && path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)))
+    }
+
+    fn disjoint(a: &Path, b: &Path) -> bool {
+        !a.starts_with(b) && !b.starts_with(a)
+    }
+
+    fn now_ms() -> Result<u64, StoreError> {
+        let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| StoreError::Denied)?;
+        u64::try_from(elapsed.as_millis()).map_err(|_| StoreError::Limit)
+    }
+
+    impl VerifiedCopyPlan {
+        pub fn verify(raw: &[u8], expected: [u8;32], public: [u8;32], signature: [u8;64])
+            -> Result<Self, StoreError> {
+            let key_pin: [u8;32] = hex::decode(OWNER_RAW_KEY_SHA256).map_err(|_| StoreError::Contract)?
+                .try_into().map_err(|_| StoreError::Contract)?;
+            Self::verify_at(raw, expected, public, signature, key_pin, now_ms()?)
+        }
+
+        fn verify_at(raw: &[u8], expected: [u8;32], public: [u8;32], signature: [u8;64],
+            key_pin: [u8;32], at: u64) -> Result<Self, StoreError> {
+            if raw.is_empty() || raw.len() > 65536 || expected == [0;32]
+                || <[u8;32]>::from(Sha256::digest(raw)) != expected
+                || <[u8;32]>::from(Sha256::digest(public)) != key_pin
+                || arcum_domain::verify_execution_outcome(&public, raw, &signature).is_err()
+            {
+                return Err(StoreError::Denied);
+            }
+            let plan: SignedPlan = serde_json::from_slice(raw).map_err(|_| StoreError::Decode)?;
+            let paths = [&plan.source_replica, &plan.source_origin, &plan.destination_root, &plan.destination_connection];
+            if plan.format != "zh-t4-account-copy-v1" || plan.source_manifest_sha256 == [0;32]
+                || plan.source_category_digest == [0;32] || plan.source_generation == 0
+                || plan.connection_sha256 == [0;32] || plan.destination.scope.purpose != Purpose::ZeroAppAccounts
+                || !paths.iter().all(|p| clean_path(p))
+                || !disjoint(&plan.source_replica, &plan.source_origin)
+                || !disjoint(&plan.destination_root, &plan.source_replica)
+                || !disjoint(&plan.destination_root, &plan.source_origin)
+                || !plan.destination_connection.starts_with(&plan.destination_root)
+                || plan.destination_connection == plan.destination_root
+                || !disjoint(&plan.destination_root, Path::new("/var/lib/zero-horizon"))
+                || !disjoint(&plan.destination_root, Path::new("/var/lib/zero-ssdb"))
+                || !disjoint(&plan.destination_root, Path::new("/home/ubuntu/zeromium-owner-keys"))
+                || plan.issued_ms > at || at >= plan.expires_ms
+                || plan.expires_ms > plan.source_expiry_ms
+                || plan.expires_ms.saturating_sub(plan.issued_ms) > 900_000
+            {
+                return Err(StoreError::Denied);
+            }
+            RouteRegistry::validate_accounts_lab(vec![plan.destination])?;
+            let verified = Self { plan, digest: expected };
+            verified.copy().rows()?;
+            Ok(verified)
+        }
+
+        fn copy(&self) -> CopyPlan<'_> {
+            CopyPlan { destination: self.plan.destination.scope, seed_version: self.plan.seed_version,
+                seed_next: self.plan.seed_next, seed_created_at: self.plan.seed_created_at,
+                origin_digest: self.digest, accounts: &self.plan.accounts, ships: &self.plan.ships,
+                members: &self.plan.members }
+        }
+
+        fn check_time(&self) -> Result<(), StoreError> {
+            let at = now_ms()?;
+            if at < self.plan.issued_ms || at >= self.plan.expires_ms { Err(StoreError::Denied) } else { Ok(()) }
+        }
+
+        fn open(&self) -> Result<AccountStore, StoreError> {
+            self.check_time()?;
+            let path = &self.plan.destination_connection;
+            if path.canonicalize().map_err(|_| StoreError::Denied)? != *path
+                || self.plan.destination_root.canonicalize().map_err(|_| StoreError::Denied)? != self.plan.destination_root
+            {
+                return Err(StoreError::Denied);
+            }
+            self.check_descriptor()?;
+            let endpoint = Endpoint::read(path).map_err(|_| StoreError::Denied)?;
+            // A copied descriptor must not point its session, key or local
+            // data directory at an original/live service outside the
+            // independently witnessed isolated destination.
+            for endpoint_path in [&endpoint.socket, &endpoint.key] {
+                if !clean_path(endpoint_path) || !endpoint_path.starts_with(&self.plan.destination_root) {
+                    return Err(StoreError::Denied);
+                }
+                let parent = endpoint_path.parent().ok_or(StoreError::Denied)?;
+                if parent.canonicalize().map_err(|_| StoreError::Denied)? != parent
+                    || !parent.starts_with(&self.plan.destination_root)
+                { return Err(StoreError::Denied); }
+            }
+            #[cfg(not(feature = "native-grid"))]
+            {
+                let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)
+                    .map_err(|_| StoreError::Denied)?).map_err(|_| StoreError::Decode)?;
+                if doc["format"] != "ZH-LOCAL-SSDB-1"
+                    || doc["data_dir"].as_str() != path.parent().and_then(Path::to_str)
+                { return Err(StoreError::Denied); }
+            }
+            self.check_descriptor()?;
+            let registry = RouteRegistry::validate_accounts_lab(vec![self.plan.destination])?;
+            AccountStore::open(&registry, self.plan.destination.scope, path)
+        }
+
+        fn check_descriptor(&self) -> Result<(), StoreError> {
+            let path = &self.plan.destination_connection;
+            use std::{io::Read, os::unix::fs::MetadataExt};
+            let root = std::fs::symlink_metadata(&self.plan.destination_root).map_err(|_| StoreError::Denied)?;
+            if !root.is_dir() || root.mode() & 0o7777 != 0o700 { return Err(StoreError::Denied); }
+            let parent = path.parent().ok_or(StoreError::Denied)?;
+            for dir in parent.ancestors().take_while(|p| p.starts_with(&self.plan.destination_root)) {
+                let m = std::fs::symlink_metadata(dir).map_err(|_| StoreError::Denied)?;
+                if !m.is_dir() || m.uid() != root.uid() || m.mode() & 0o7777 != 0o700 {
+                    return Err(StoreError::Denied);
+                }
+            }
+            let meta = std::fs::symlink_metadata(path).map_err(|_| StoreError::Denied)?;
+            if !meta.is_file() || meta.uid() != root.uid() || meta.mode() & 0o7777 != 0o600
+                || meta.nlink() != 1 || meta.len() == 0 || meta.len() > 65536
+            { return Err(StoreError::Denied); }
+            let file = std::fs::File::open(path).map_err(|_| StoreError::Denied)?;
+            let stamp = |m: &std::fs::Metadata| (m.dev(),m.ino(),m.uid(),m.mode(),m.nlink(),
+                m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+            if stamp(&file.metadata().map_err(|_| StoreError::Denied)?) != stamp(&meta) {
+                return Err(StoreError::Denied);
+            }
+            let mut data = Vec::new();
+            file.take(65537).read_to_end(&mut data).map_err(|_| StoreError::Denied)?;
+            let end = std::fs::symlink_metadata(path).map_err(|_| StoreError::Denied)?;
+            if data.len() as u64 != meta.len()
+                || <[u8;32]>::from(Sha256::digest(&data)) != self.plan.connection_sha256
+                || stamp(&end) != stamp(&meta)
+            { return Err(StoreError::Denied); }
+            Ok(())
+        }
+
+        /// Offline mutation only. No service/session or live source access.
+        /// A lost acknowledgement is never retried; exact readback or refusal.
+        pub fn apply(&self) -> Result<OutcomeState, StoreError> {
+            let store = self.open()?;
+            self.check_descriptor()?;
+            self.check_time()?;
+            let result = self.copy().apply_once(&store)?;
+            self.check_descriptor()?;
+            self.check_time()?;
+            Ok(result)
+        }
+
+        pub fn reconcile(&self) -> Result<OutcomeState, StoreError> {
+            let store = self.open()?;
+            let state = self.copy().reconcile(&store)?;
+            self.check_descriptor()?;
+            self.check_time()?;
+            Ok(state)
+        }
+
+        pub fn report(&self) -> serde_json::Value {
+            let deltas: Vec<_> = self.plan.ships.iter().filter_map(|(_, ent)| {
+                let level = ent.plan_tier.to_membership_level();
+                let nominal_storage = level.cloud_storage_quota_bytes(Lvl4StorageConfig::default());
+                let nominal_slots = level.server_slot_limit().numeric_cap();
+                let storage_shrink = nominal_storage.is_some_and(|limit| limit < ent.cloud_storage_quota_bytes);
+                let slot_shrink = nominal_slots.is_some_and(|limit| limit < ent.inventory_limit);
+                (storage_shrink || slot_shrink).then(|| serde_json::json!({
+                    "ship_identity_sha256":hex::encode(Sha256::digest(ent.ship_id.as_bytes())),
+                    "plan_tier":ent.plan_tier,"membership_level":level,
+                    "stored_storage_quota_bytes":ent.cloud_storage_quota_bytes,
+                    "stored_storage_used_bytes":ent.cloud_storage_used_bytes,
+                    "stored_inventory_limit":ent.inventory_limit,"stored_inventory_used":ent.inventory_used,
+                    "nominal_storage_quota_bytes":nominal_storage,"nominal_inventory_limit":nominal_slots,
+                    "storage_shrink_if_replaced":storage_shrink,"inventory_shrink_if_replaced":slot_shrink,
+                    "stored_entitlement_preserved":true
+                }))
+            }).collect();
+            serde_json::json!({"format":"zh-t4-account-copy-result-v1",
+                "source_manifest_sha256":hex::encode(self.plan.source_manifest_sha256),
+                "source_category_digest":hex::encode(self.plan.source_category_digest),
+                "source_generation":self.plan.source_generation,
+                "plan_sha256":hex::encode(self.digest),
+                "accounts":self.plan.accounts.len(),"ships":self.plan.ships.len(),"members":self.plan.members.len(),
+                "legacy_effective_quota_shrink_rows":deltas.len(),"legacy_quota_deltas":deltas,
+                "commercial_rows_changed":false,
+                "account_mapping_required_for_serving":true,
+                "serving_authorized":false,"activation_authorized":false})
+        }
+    }
+
+    #[cfg(all(test, not(feature = "native-grid")))]
+    #[test]
+    fn signed_offline_plan_checks_seed_fence_descriptor_and_exact_replay() {
+        use arcum_domain::entitlements::PlanTier;
+        use libssdb::client::provision_local;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("t4-account-signed-{}",Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Lab(PathBuf);
+        impl Drop for Lab { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _lab = Lab(root.clone());
+        let db = root.join("db");
+        let conn = provision_local(&db, "accounts", &[(TABLE,6)]).unwrap();
+        for dir in [&db, &db.join("apps"), &db.join("apps/accounts")] {
+            std::fs::set_permissions(dir,std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::set_permissions(&conn,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let scope=ScopeKey { tenant:Uuid::new_v4(), purpose:Purpose::ZeroAppAccounts, policy_revision:1 };
+        let route=RackRoute { scope,visibility:Visibility::Private,protection:Protection::Protected,
+            identity:RackIdentity::from_endpoint(&Endpoint::read(&conn).unwrap()) };
+        let registry=RouteRegistry::validate_accounts_lab(vec![route]).unwrap();
+        let seed_at=100;
+        initialize_empty_accounts_rack(&registry,scope,&conn,true,seed_at).unwrap();
+        let store=AccountStore::open(&registry,scope,&conn).unwrap();
+        let master=Uuid::new_v4();let ship_id=Uuid::new_v4();
+        let account=Account {account_id:master,account_kind:AccountKind::Human,handle:"legacy.fixture".into(),
+            display_name:"Synthetic legacy only".into(),
+            credential:AccountCredential::Legacy(OperatorOnly::OperatorToken),
+            membership_type:MembershipType::Subscription,membership_level:MembershipLevel::Lvl2,
+            created_at:100,status:AccountStatus::Active,deleted_at:None,ban_reason:None,banned_by:None,banned_at:None,revision:3};
+        let member=ShipMembership {id:Uuid::new_v4(),user_id:master,ship_id,role:ShipRole::Master,
+            pilot_kind:PilotKind::Human,active:true,revision:3,assigned_by:None,assigned_by_kind:None};
+        let ship=ShipRecord::new(ship_id,"Synthetic legacy ship",master,100).unwrap();
+        let mut ent=PlanTier::Standard10G.default_entitlements(ship_id,100);
+        ent.membership_level=None;
+        ent.cloud_storage_used_bytes=6 * arcum_domain::entitlements::GIB;
+        assert_eq!(serde_json::to_value(ent.plan_tier).unwrap(),"standard10_g");
+        let descriptor=std::fs::read(&conn).unwrap();
+        let at=now_ms().unwrap();
+        let doc=serde_json::json!({"format":"zh-t4-account-copy-v1","source_manifest_sha256":vec![1u8;32],
+            "source_category_digest":vec![2u8;32],"source_generation":4,"source_expiry_ms":at+120000,
+            "issued_ms":at,"expires_ms":at+60000,
+            "source_replica":root.with_extension("synthetic-replica"),"source_origin":"/synthetic/origin",
+            "destination_root":root,"destination_connection":conn,
+            "connection_sha256":Sha256::digest(&descriptor).to_vec(),"destination":route,
+            "seed_version":1,"seed_next":7,"seed_created_at":seed_at,
+            "accounts":[account],"ships":[[ship,ent]],"members":[member]});
+        let raw=serde_json::to_vec(&doc).unwrap();
+        let expected=Sha256::digest(&raw).into();
+        let key=arcum_domain::generate_connector_key(); // synthetic fixture key only
+        let public=key.verifying_key().to_bytes();
+        let key_pin=Sha256::digest(public).into();
+        let sig=arcum_domain::sign_connector(&key,&raw);
+        assert!(VerifiedCopyPlan::verify_at(&raw,expected,public,[0;64],key_pin,at).is_err());
+        assert!(VerifiedCopyPlan::verify_at(&raw,expected,public,sig,[0;32],at).is_err());
+        assert!(VerifiedCopyPlan::verify_at(&raw,expected,public,sig,key_pin,at+60000).is_err());
+        let verified=VerifiedCopyPlan::verify_at(&raw,expected,public,sig,key_pin,at).unwrap();
+        // Even a signed descriptor cannot point its local data path to an
+        // unrelated source. Test this against a nonexistent synthetic path.
+        let crossed_path=root.with_extension("never-opened-origin");
+        let mut crossed_descriptor:serde_json::Value=serde_json::from_slice(&descriptor).unwrap();
+        crossed_descriptor["data_dir"]=serde_json::to_value(&crossed_path).unwrap();
+        let crossed_bytes=serde_json::to_vec(&crossed_descriptor).unwrap();
+        std::fs::write(&conn,&crossed_bytes).unwrap();
+        let mut crossed=doc.clone();
+        crossed["connection_sha256"]=serde_json::to_value(Sha256::digest(&crossed_bytes).to_vec()).unwrap();
+        let crossed_raw=serde_json::to_vec(&crossed).unwrap();
+        let crossed_pin=Sha256::digest(&crossed_raw).into();
+        let crossed_sig=arcum_domain::sign_connector(&key,&crossed_raw);
+        let crossed_plan=VerifiedCopyPlan::verify_at(&crossed_raw,crossed_pin,public,crossed_sig,key_pin,at).unwrap();
+        assert!(crossed_plan.apply().is_err());
+        assert!(!crossed_path.exists());
+        std::fs::write(&conn,&descriptor).unwrap();
+        assert_eq!(verified.reconcile().unwrap(),OutcomeState::Ready);
+        assert_eq!(verified.apply().unwrap(),OutcomeState::Exact);
+        let fence=store.rack.fence().unwrap();
+        assert_eq!(verified.apply().unwrap(),OutcomeState::Exact);
+        store.rack.check(&fence).unwrap();
+        assert_eq!(verified.report()["legacy_effective_quota_shrink_rows"],1);
+        assert_eq!(verified.report()["legacy_quota_deltas"][0]["stored_storage_used_bytes"],6*arcum_domain::entitlements::GIB);
+        let preserved=store.rack.get::<ShipEntitlements>(&fence,&format!("@legacy-entitlement/{ship_id}"),
+            "LEGACY_ENTITLEMENT_V1").unwrap().unwrap().value;
+        assert_eq!(preserved,ent.annotated_legacy_copy().unwrap());
+        // A descriptor that changed after independent pinning cannot be used.
+        std::fs::write(&conn,[descriptor.as_slice(),b" "].concat()).unwrap();
+        assert!(verified.reconcile().is_err());
+        std::fs::write(&conn,&descriptor).unwrap();
+        // An extra foreign row outside allocator bounds must not be hidden by
+        // the account-owner filter. Whole-table projection catches it.
+        let table=store.rack.session.bind(TABLE).unwrap();
+        let rogue=[ScalarRef::Text("rogue"),ScalarRef::Text("foreign"),ScalarRef::Text("UNKNOWN"),
+            ScalarRef::Text("{}"),ScalarRef::Text("V1"),ScalarRef::Integer(1)];
+        table.submit(*Uuid::new_v4().as_bytes(),&Operation::Commit{changes:&[
+            Change::Insert{row:fence.next+1,values:&rogue}]}).unwrap();
+        assert!(verified.reconcile().is_err());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn lost_ack_requires_exact_readback() {
+        let lost = || Err(StoreError::Engine("unknown".into()));
+        assert_eq!(finish(lost(), || Ok(OutcomeState::Exact)).unwrap(), OutcomeState::Exact);
+        assert!(finish(lost(), || Ok(OutcomeState::Ready)).is_err());
+        assert!(finish(lost(), || Err(StoreError::Conflict)).is_err());
+        assert!(finish(Err(StoreError::Conflict), || panic!("no retry")).is_err());
+    }
+
+    fn finish(
+        result: Result<(), StoreError>,
+        read: impl FnOnce() -> Result<OutcomeState, StoreError>,
+    ) -> Result<OutcomeState, StoreError> {
+        match result {
+            Ok(()) | Err(StoreError::Engine(_)) => match read() {
+                Ok(OutcomeState::Exact) => Ok(OutcomeState::Exact),
+                _ => Err(StoreError::Engine("legacy copy unresolved; reconcile only".into())),
+            },
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[cfg(all(test, not(feature = "native-grid")))]
 mod tests {
     use super::*;
@@ -1642,6 +2261,98 @@ mod tests {
         initialize_empty_accounts_rack(&registry, scope, &conn, true, 1_700_000_000).unwrap();
         let store = AccountStore::open(&registry, scope, &conn).unwrap();
         (store, dir)
+    }
+
+    #[test]
+    fn exact_legacy_copy_refuses_conflicts_and_password_login() {
+        use arcum_domain::entitlements::PlanTier;
+        use arcum_domain::zero_app_client::{AccountCredential, OperatorOnly};
+        use legacy_copy::{CopyPlan, OutcomeState};
+        let (store, fixture_dir) = test_store();
+        let f = store.rack.fence().unwrap();
+        let master = Uuid::new_v4();
+        let ship = Uuid::new_v4();
+        let a = Account {
+            account_id: master,
+            account_kind: AccountKind::Human,
+            handle: "legacy.master".into(),
+            display_name: "Legacy".into(),
+            credential: AccountCredential::Legacy(OperatorOnly::OperatorToken),
+            membership_type: MembershipType::Subscription,
+            membership_level: MembershipLevel::Lvl2,
+            created_at: 100,
+            status: AccountStatus::Active,
+            deleted_at: None,
+            ban_reason: None,
+            banned_by: None,
+            banned_at: None,
+            revision: 1,
+        };
+        assert!(a.verify_login(&"a".repeat(64)).is_err());
+        let member = ShipMembership {
+            id: Uuid::new_v4(),
+            user_id: master,
+            ship_id: ship,
+            role: ShipRole::Master,
+            pilot_kind: PilotKind::Human,
+            active: true,
+            revision: 7,
+            assigned_by: None,
+            assigned_by_kind: None,
+        };
+        let ships = [(ShipRecord::new(ship, "Lab", master, 100).unwrap(),
+            PlanTier::Standard10G.default_entitlements(ship, 100))];
+        let mut plan = CopyPlan {
+            destination: store.rack.scope,
+            seed_version: f.version,
+            seed_next: f.next,
+            seed_created_at: 1_700_000_000,
+            origin_digest: [7; 32],
+            accounts: std::slice::from_ref(&a),
+            ships: &ships,
+            members: std::slice::from_ref(&member),
+        };
+        let second = Account {
+            account_id: Uuid::new_v4(),
+            handle: "legacy.second".into(),
+            ..a.clone()
+        };
+        let duplicate = ShipMembership {
+            user_id: second.account_id,
+            id: Uuid::new_v4(),
+            ..member.clone()
+        };
+        let invalid = CopyPlan {
+            accounts: &[a.clone(), second],
+            members: &[member.clone(), duplicate],
+            ..plan
+        };
+        assert!(matches!(invalid.apply_once(&store), Err(StoreError::Conflict)));
+        assert!(!store.legacy_mapping_present().unwrap());
+        assert_eq!(plan.reconcile(&store).unwrap(), OutcomeState::Ready);
+        assert_eq!(plan.apply_once(&store).unwrap(), OutcomeState::Exact);
+        assert!(store.legacy_mapping_present().unwrap());
+        let current = arcum_domain::ship::ShipMemberships::validate(ship, 1, vec![member.clone()])
+            .unwrap().select(master).unwrap();
+        store.verify_mapped_operator(&current).unwrap();
+        let mut changed = member.clone();
+        changed.revision += 1;
+        let changed = arcum_domain::ship::ShipMemberships::validate(ship, 1, vec![changed])
+            .unwrap().select(master).unwrap();
+        assert!(store.verify_mapped_operator(&changed).is_err());
+        let after = store.rack.fence().unwrap();
+        assert_eq!(plan.apply_once(&store).unwrap(), OutcomeState::Exact);
+        store.rack.check(&after).unwrap();
+        assert_eq!(store.list_ship_memberships(ship).unwrap(), vec![member.clone()]);
+        assert!(store.login_with_credentials("legacy.master", &"a".repeat(64), 10, 101).is_err());
+        assert!(store.verify_session(&"a".repeat(64), 101).is_err());
+        plan.origin_digest[0] ^= 1;
+        assert!(plan.apply_once(&store).is_err());
+        plan.seed_version += 2;
+        assert!(plan.apply_once(&store).is_err());
+        store.rack.check(&after).unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(fixture_dir);
     }
 
     #[test]

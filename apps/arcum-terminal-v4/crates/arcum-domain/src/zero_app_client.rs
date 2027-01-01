@@ -303,6 +303,21 @@ pub fn normalize_handle(raw: &str) -> Result<String, AccountError> {
     Ok(trimmed)
 }
 
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// Existing password objects retain their exact JSON shape. No default variant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AccountCredential {
+    Password(PasswordHash),
+    Legacy(OperatorOnly),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperatorOnly {
+    #[serde(rename = "legacy_operator_only_v1")]
+    OperatorToken,
+}
+
 /// Shared Zero App Client Account entity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -310,7 +325,7 @@ pub struct Account {
     pub account_kind: AccountKind,
     pub handle: String,
     pub display_name: String,
-    pub credential: PasswordHash,
+    pub credential: AccountCredential,
     #[serde(default)]
     pub membership_type: MembershipType,
     #[serde(default)]
@@ -368,7 +383,7 @@ impl Account {
             account_kind,
             handle,
             display_name,
-            credential,
+            credential: AccountCredential::Password(credential),
             membership_type,
             membership_level,
             created_at,
@@ -396,7 +411,9 @@ impl Account {
         if self.created_at == 0 || self.revision == 0 {
             return Err(AccountError::Invalid("timestamp_or_revision"));
         }
-        self.credential.validate()?;
+        if let AccountCredential::Password(hash) = &self.credential {
+            hash.validate()?;
+        }
         Ok(())
     }
 
@@ -410,7 +427,10 @@ impl Account {
 
     pub fn verify_login(&self, password: &str) -> Result<(), AccountError> {
         self.ensure_active()?;
-        if !self.credential.verify(password) {
+        let AccountCredential::Password(hash) = &self.credential else {
+            return Err(AccountError::InvalidCredentials);
+        };
+        if !hash.verify(password) {
             return Err(AccountError::InvalidCredentials);
         }
         Ok(())
@@ -530,5 +550,27 @@ mod tests {
             acc.verify_login("super-secret-pass"),
             Err(AccountError::Banned)
         );
+    }
+}
+
+
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+#[cfg(test)]
+mod legacy_credential_tests {
+    use super::*;
+
+    #[test]
+    fn password_encoding_remains_exact_and_operator_only_has_no_hash() {
+        let hash = PasswordHash::hash_password("Synthetic-fixture-password").unwrap();
+        let legacy_password_bytes = serde_json::to_vec(&hash).unwrap();
+        let credential = AccountCredential::Password(hash.clone());
+        assert_eq!(serde_json::to_vec(&credential).unwrap(), legacy_password_bytes);
+        assert_eq!(serde_json::from_slice::<AccountCredential>(&legacy_password_bytes).unwrap(),credential);
+        let operator = AccountCredential::Legacy(OperatorOnly::OperatorToken);
+        assert_eq!(serde_json::to_value(&operator).unwrap(),"legacy_operator_only_v1");
+        assert_eq!(serde_json::from_str::<AccountCredential>("\"legacy_operator_only_v1\"").unwrap(),operator);
+        for invalid in ["null","{}", "\"unknown\""] {
+            assert!(serde_json::from_str::<AccountCredential>(invalid).is_err());
+        }
     }
 }

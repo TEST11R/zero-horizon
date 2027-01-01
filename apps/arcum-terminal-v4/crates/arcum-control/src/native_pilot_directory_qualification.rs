@@ -180,6 +180,8 @@ fn fixture_with_redemption(redemption: bool) -> Fixture {
     let binding = redemption.then(|| Arc::new(SyntheticRecipientVerifier(std::sync::Mutex::new(None))));
     let auth = Arc::new(Auth {
         path, ship, origin: ORIGIN.into(), registry: registry.clone(),
+        accounts: None,
+        legacy_mapping_required: false,
         recipient_verifier: binding.clone().map(|v| v as Arc<dyn RecipientIdentityVerifier>),
         slots: Arc::new(tokio::sync::Semaphore::new(16)),
         login_slots: Arc::new(tokio::sync::Semaphore::new(4)),
