@@ -12,7 +12,7 @@ use arcum_infra::v1::Identity;
 use arcum_store::{
     StoreError,
     commercial::ship::ShipCommercial,
-    mapper::{Purpose, RackRoute},
+    mapper::{Purpose, RackRoute, ScopeKey},
     route_registry::RouteRegistry,
     ship_authority::runtime_registry::ShipRuntimeRegistry,
 };
@@ -129,11 +129,59 @@ impl SessionRecord {
 struct SessionFile {
     sessions: Vec<SessionRecord>,
 }
+/// Independent identity authority boundary for pre-member invitation
+/// redemption. The verifier must establish a fresh canonical Auth Human
+/// class, exact issuer/tenant/subject, and owner-approved subject→Terminal UUID
+/// mapping bound to the already verified operator session and active Ship.
+/// It is not a credential issuer, a request parser, or a local fallback.
+/// No production verifier is configured by the current runtime.
+#[derive(Clone)]
+struct RecipientIdentityBinding {
+    issuer: String,
+    tenant: String,
+    subject: String,
+    class: String,
+    recipient: Uuid,
+    ship: Uuid,
+    session_pin: [u8; 32],
+    revision: u64,
+    observed_at: u64,
+    expires: u64,
+}
+
+trait RecipientIdentityVerifier: Send + Sync {
+    fn verify_current(&self, pin: &[u8; 32], now: u64) -> Option<RecipientIdentityBinding>;
+}
+
+impl RecipientIdentityBinding {
+    fn admits(&self, account: &VerifiedAccount, ship: Uuid, pin: &[u8; 32], at: u64) -> bool {
+        let subject = self.subject.strip_prefix("prn_");
+        self.class == "human"
+            && valid_origin(&self.issuer)
+            && !self.tenant.is_empty() && self.tenant.len() <= 128
+            && self.tenant.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && subject.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.recipient == account.user() && !self.recipient.is_nil()
+            && self.ship == ship && account.active_ship_id() == Some(ship)
+            && self.revision > 0 && self.observed_at == at
+            && at < self.expires && self.expires <= account.expires()
+            && same_hash(&self.session_pin, pin)
+    }
+
+    fn same_binding(&self, other: &Self) -> bool {
+        self.issuer == other.issuer && self.tenant == other.tenant
+            && self.subject == other.subject && self.class == other.class
+            && self.recipient == other.recipient && self.ship == other.ship
+            && self.revision == other.revision && self.expires == other.expires
+            && same_hash(&self.session_pin, &other.session_pin)
+    }
+}
 struct Auth {
     path: PathBuf,
     ship: Uuid,
     origin: String,
     registry: ShipRuntimeRegistry,
+    recipient_verifier: Option<Arc<dyn RecipientIdentityVerifier>>,
     slots: Arc<tokio::sync::Semaphore>,
     login_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -319,6 +367,357 @@ fn origin_matches(headers: &HeaderMap, auth: &Auth) -> bool {
         .is_some_and(|got| origin_allowed(got, &auth.origin))
         && values.next().is_none()
 }
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// This is a readback of committed human admission, never an identity issuer.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoverQuery {
+    ship: Uuid,
+    policy_revision: u64,
+    invitation: Uuid,
+    request: Uuid,
+}
+
+fn handover_session(
+    file: &SessionFile,
+    ship: Uuid,
+    account: &VerifiedAccount,
+    at: u64,
+) -> bool {
+    let Some(pin) = account.session_pin() else {
+        return false;
+    };
+    let Ok(Some(current)) = verify_session_pin(file, ship, pin, at) else {
+        return false;
+    };
+    current.user() == account.user()
+        && current.expires() == account.expires()
+        && current.ships() == account.ships()
+        && account.active_ship_id() == Some(ship)
+        && file.sessions.iter().any(|entry| {
+            same_hash(&entry.hash, pin) && entry.active_ship_id.unwrap_or(entry.ship) == ship
+        })
+}
+
+
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// The request UUID is the immutable issuance ID. A lost response cannot
+// retrieve or mint another secret for that ID. The invitation is not an
+// account/session credential; independent recipient identity is still needed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueInvitation {
+    ship: Uuid,
+    policy_revision: u64,
+    request: Uuid,
+    recipient: Uuid,
+    ttl_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeInvitation {
+    ship: Uuid,
+    policy_revision: u64,
+    invitation: Uuid,
+    request: Uuid,
+}
+
+fn invitation_session(
+    auth: &Auth,
+    account: &VerifiedAccount,
+    ship: Uuid,
+    revision: u64,
+) -> Result<(u64, arcum_domain::ship::ShipContext), StatusCode> {
+    use arcum_domain::ship::{PilotKind, ShipRole};
+    let file = read_private(&auth.path, 262144)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !handover_session(&file, ship, account, at) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let master = auth.registry.select_member(account.user())
+        .map_err(|e| membership_login_status(&e))?;
+    if master.ship_id() != ship || master.policy_revision() != revision
+        || master.role() != ShipRole::Master || master.pilot_kind() != PilotKind::Human
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok((at, master))
+}
+
+fn invitation_status(error: &StoreError) -> StatusCode {
+    if matches!(error, StoreError::Conflict) {
+        StatusCode::CONFLICT
+    } else {
+        membership_login_status(error)
+    }
+}
+
+async fn issue_invitation(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<IssueInvitation>,
+) -> Result<Response, StatusCode> {
+    use arcum_domain::ship_invitation::{InvitationRequest, MAX_INVITATION_TTL};
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if q.request.is_nil() || q.recipient.is_nil()
+        || q.ttl_seconds == 0 || q.ttl_seconds > MAX_INVITATION_TTL
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (at, master) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        if q.recipient == master.user_id() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let expires = at.checked_add(q.ttl_seconds).ok_or(StatusCode::BAD_REQUEST)?;
+        let mut secret = [0u8; 32];
+        File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut secret))
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if secret == [0; 32] {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let request = InvitationRequest {
+            id: q.request,
+            recipient: q.recipient,
+            membership: Uuid::new_v4(),
+            issued: at,
+            expires,
+        };
+        let metadata = auth.registry.issue_human_invitation(&master, request, &secret)
+            .map_err(|e| invitation_status(&e))?;
+        // Never reveal the bearer if the session or Master fence changed
+        // across the atomic commit. An orphaned committed intent can be
+        // inspected and revoked, but its secret cannot be recovered.
+        let (end, current) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        if current != master || end < at || end >= expires {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok((StatusCode::CREATED, axum::Json(serde_json::json!({
+            "invitation": metadata, "secret": hex::encode(secret), "session_issued": false
+        }))).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+async fn revoke_invitation(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<RevokeInvitation>,
+) -> Result<Response, StatusCode> {
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if q.invitation.is_nil() || q.request.is_nil() || q.invitation == q.request {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (at, master) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        let metadata = auth.registry.revoke_human_invitation(&master, q.invitation, q.request, at)
+            .map_err(|e| invitation_status(&e))?;
+        let (end, current) = invitation_session(&auth, &account, q.ship, q.policy_revision)?;
+        if current != master || end < at {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(axum::Json(metadata).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+/// Source-only recipient admission. Actual independent Human binding is
+/// required; absence is not permission to derive identity from an invite.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemInvitation {
+    ship: Uuid,
+    policy_revision: u64,
+    invitation: Uuid,
+    request: Uuid,
+    secret: String,
+}
+
+fn recipient_binding(
+    auth: &Auth,
+    account: &VerifiedAccount,
+    ship: Uuid,
+) -> Result<(u64, RecipientIdentityBinding), StatusCode> {
+    let verifier = auth.recipient_verifier.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let file = read_private(&auth.path, 262144).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !handover_session(&file, ship, account, at) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let pin = account.session_pin().ok_or(StatusCode::UNAUTHORIZED)?;
+    let binding = verifier.verify_current(pin, at).ok_or(StatusCode::FORBIDDEN)?;
+    if !binding.admits(account, ship, pin, at) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok((at, binding))
+}
+
+async fn redeem_invitation(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<RedeemInvitation>,
+) -> Result<Response, StatusCode> {
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if q.policy_revision == 0 || q.invitation.is_nil() || q.request.is_nil()
+        || q.invitation == q.request || q.secret.len() != 64
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut secret = [0u8; 32];
+    if hex::decode_to_slice(&q.secret, &mut secret).is_err() || secret == [0; 32] {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let (start, first) = recipient_binding(&auth, &account, q.ship)?;
+        // Fresh independent binding and original operator-session recheck
+        // before the only durable attempt. The native CAS itself checks the
+        // exact expected scope, issuer, single-use secret, expiry and replay.
+        let (at, current) = recipient_binding(&auth, &account, q.ship)?;
+        if at < start || !first.same_binding(&current) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let scope = ScopeKey { tenant: q.ship, purpose: Purpose::TenantAuthority,
+            policy_revision: q.policy_revision };
+        let receipt = auth.registry.redeem_human_invitation(
+            scope, q.invitation, q.request, current.recipient, &secret, at,
+        ).map_err(|e| invitation_status(&e))?;
+        // Never retry an unknown committed result or authorize the new
+        // scope with the old registry. If identity changes while committing,
+        // withhold the receipt; owner reconciliation can recover the native
+        // immutable intent independently. This is not cross-authority CAS.
+        let (end, final_binding) = recipient_binding(&auth, &account, q.ship)?;
+        if end < at || !current.same_binding(&final_binding) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if receipt.new_scope.tenant != q.ship
+            || receipt.new_scope.purpose != Purpose::TenantAuthority
+            || q.policy_revision.checked_add(1) != Some(receipt.new_scope.policy_revision)
+            || receipt.invitation.id != q.invitation
+            || receipt.invitation.recipient != current.recipient
+            || receipt.invitation.state != arcum_domain::ship_invitation::InvitationState::Consumed
+            || receipt.intent.request != q.request
+            || receipt.intent.invitation != q.invitation
+            || receipt.intent.actor != current.recipient
+            || receipt.intent.committed_policy_revision != receipt.new_scope.policy_revision
+            || receipt.intent.action != arcum_store::ship_authority::invitation::InvitationAction::Redeemed
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok((StatusCode::ACCEPTED, axum::Json(serde_json::json!({
+            "ship":q.ship, "recipient":current.recipient, "invitation":q.invitation,
+            "redemption":q.request, "policy_revision":receipt.new_scope.policy_revision,
+            "route_reconciliation_required":true, "session_issued":false
+        }))).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryQuery {
+    ship: Uuid,
+    policy_revision: u64,
+}
+
+async fn pilot_directory(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<DirectoryQuery>,
+) -> Result<Response, StatusCode> {
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let check = || -> Result<u64, StatusCode> {
+            let file = read_private(&auth.path, 262144)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            handover_session(&file, auth.ship, &account, at)
+                .then_some(at).ok_or(StatusCode::UNAUTHORIZED)
+        };
+        let at = check()?;
+        let master = auth.registry.select_member(account.user())
+            .map_err(|e| membership_login_status(&e))?;
+        if master.ship_id() != q.ship || master.policy_revision() != q.policy_revision {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let mut view = auth.registry.pilot_directory(&master, at)
+            .map_err(|e| membership_login_status(&e))?;
+        let end = check()?;
+        if end < at {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        view.pending.retain(|m| end < m.expires);
+        Ok(axum::Json(view).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
+async fn confirmed_handover(
+    State(auth): State<Arc<Auth>>,
+    axum::Extension(account): axum::Extension<VerifiedAccount>,
+    headers: HeaderMap,
+    axum::Json(q): axum::Json<HandoverQuery>,
+) -> Result<Response, StatusCode> {
+    use arcum_domain::ship::{PilotKind, ShipRole};
+    if q.ship != auth.ship || !origin_matches(&headers, &auth) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let permit = auth.slots.clone().try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let revalidate = || -> Result<(), StatusCode> {
+            let file = read_private(&auth.path, 262144)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            handover_session(&file, auth.ship, &account, at)
+                .then_some(()).ok_or(StatusCode::UNAUTHORIZED)
+        };
+        revalidate()?;
+        let select = || auth.registry.select_member(account.user())
+            .map_err(|e| membership_login_status(&e));
+        let master = select()?;
+        if master.ship_id() != auth.ship || master.role() != ShipRole::Master
+            || master.pilot_kind() != PilotKind::Human
+            || master.policy_revision() != q.policy_revision
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let crew = auth.registry.confirmed_human_admission(&master, q.invitation, q.request)
+            .map_err(|e| membership_login_status(&e))?;
+        if select()? != master {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        revalidate()?;
+        Ok(axum::Json(serde_json::json!({
+            "ship": crew.ship_id(), "pilot": crew.user_id(), "membership": crew.membership_id(),
+            "policy_revision": crew.policy_revision(), "role": "Crew", "pilot_kind": "Human",
+            "session_issued": false
+        })).into_response())
+    }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+
 fn public_response(body: impl IntoResponse) -> Response {
     (
         [
@@ -397,6 +796,25 @@ fn select_login_member(
 #[serde(deny_unknown_fields)]
 struct Login {
     token: String,
+    invitation: Option<Uuid>,
+    redemption: Option<Uuid>,
+    policy_revision: Option<u64>,
+}
+
+impl Login {
+    // Optional receipt pins constrain an existing operator login. They are
+    // never identity evidence and a partial set cannot fall back to login.
+    fn admission(&self) -> Result<Option<(Uuid, Uuid, u64)>, StatusCode> {
+        match (self.invitation, self.redemption, self.policy_revision) {
+            (None, None, None) => Ok(None),
+            (Some(id), Some(request), Some(policy))
+                if !id.is_nil() && !request.is_nil() && id != request && policy > 1 =>
+            {
+                Ok(Some((id, request, policy)))
+            }
+            _ => Err(StatusCode::FORBIDDEN),
+        }
+    }
 }
 async fn login(
     State(auth): State<Arc<Auth>>,
@@ -406,6 +824,9 @@ async fn login(
     if !origin_matches(&headers, &auth) {
         return login_failure(StatusCode::UNAUTHORIZED);
     }
+    let Ok(admission) = login.admission() else {
+        return login_failure(StatusCode::FORBIDDEN);
+    };
     let Some(raw) = parse_account_token(&login.token) else {
         return login_failure(StatusCode::UNAUTHORIZED);
     };
@@ -422,7 +843,16 @@ async fn login(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .ok_or(StatusCode::UNAUTHORIZED)?;
         select_login_member(
-            || auth.registry.select_member(a.user()).map(|_| ()),
+            || match admission {
+                None => auth.registry.select_member(a.user()).map(|_| ()),
+                Some((id, request, policy)) => {
+                    let file = read_private(&auth.path, 262144).map_err(|_| StoreError::Denied)?;
+                    if !handover_session(&file, auth.ship, &a, now().ok_or(StoreError::Denied)?) {
+                        return Err(StoreError::Denied);
+                    }
+                    auth.registry.confirm_recipient_login(a.user(), id, request, policy)
+                }
+            },
             || std::thread::sleep(Duration::from_millis(500)),
         )
         .map_err(|e| membership_login_status(&e))?;
@@ -434,6 +864,13 @@ async fn login(
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if current.user() != a.user() || current.expires() != a.expires() {
             return Err(StatusCode::UNAUTHORIZED);
+        }
+        if admission.is_some() {
+            let file = read_private(&auth.path, 262144)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if !handover_session(&file, auth.ship, &a, now().ok_or(StatusCode::UNAUTHORIZED)?) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
         }
         Ok(current)
     })
@@ -552,6 +989,56 @@ fn session_resolver(auth: Arc<Auth>) -> AmfSessionResolver {
             account.expires(),
         ))
     })
+}
+
+/// Shared exact native operator-session and read-only Bridge composition.
+/// The production listener and isolated no-listener qualification use this router.
+fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
+    let app: Router = bridge
+        .router()
+        .route(
+            "/v4/ship/pilots/directory",
+            post(pilot_directory)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(256)),
+        )
+        .route(
+            "/v4/ship/invitations/issue",
+            post(issue_invitation)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/v4/ship/invitations/revoke",
+            post(revoke_invitation)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/v4/ship/invitations/redeem",
+            post(redeem_invitation)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route(
+            "/v4/ship/invitations/handover",
+            post(confirmed_handover)
+                .with_state(auth.clone())
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .layer(middleware::from_fn_with_state(auth.clone(), authenticate));
+    let public = Router::new()
+        .route("/", get(login_page))
+        .route("/health", get(liveness))
+        .route(
+            "/v4/session",
+            get(login_page)
+                .post(login)
+                .layer(DefaultBodyLimit::max(512)),
+        )
+        .route("/v4/signout", post(signout))
+        .with_state(auth);
+    app.merge(public)
 }
 
 async fn serve_native_inner(
@@ -727,6 +1214,7 @@ async fn serve_native_inner(
         ship: scope.tenant,
         origin: cfg.https_origin,
         registry: registry.clone(),
+        recipient_verifier: None,
         slots: Arc::new(tokio::sync::Semaphore::new(16)),
         login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     });
@@ -782,22 +1270,7 @@ async fn serve_native_inner(
     let bridge = bridge
         .with_observations(observations.clone())
         .with_install_tokens(enrollment.clone(), install_origin);
-    let app: Router = bridge
-        .router()
-        .layer(middleware::from_fn_with_state(auth.clone(), authenticate));
-    let public = Router::new()
-        .route("/", get(login_page))
-        .route("/health", get(liveness))
-        .route(
-            "/v4/session",
-            get(login_page)
-                .post(login)
-                .layer(DefaultBodyLimit::max(512)),
-        )
-        .route("/v4/signout", post(signout))
-        .with_state(auth);
-    let app = app
-        .merge(public)
+    let app = operator_bridge_router(bridge, auth)
         .merge(crate::native_enrollment::router(enrollment))
         .merge(crate::native_phase8_installer::router(installer));
     let app = match observations {
@@ -818,6 +1291,27 @@ async fn serve_native_inner(
 #[cfg(test)]
 mod login_reliability_tests {
     use super::*;
+
+    #[test]
+    fn invitation_login_requires_complete_pins_and_independent_token() {
+        let mut login = Login {
+            token: String::new(),
+            invitation: None,
+            redemption: None,
+            policy_revision: None,
+        };
+        assert_eq!(login.admission(), Ok(None));
+        login.invitation = Some(Uuid::new_v4());
+        assert!(login.admission().is_err());
+        login.redemption = login.invitation;
+        login.policy_revision = Some(2);
+        assert!(login.admission().is_err());
+        login.redemption = Some(Uuid::new_v4());
+        assert!(login.admission().unwrap().is_some());
+        assert!(parse_account_token(&login.token).is_none());
+        login.policy_revision = Some(1);
+        assert!(login.admission().is_err());
+    }
 
     #[test]
     fn native_identity_uses_one_exact_nonzero_account_token() {
@@ -955,6 +1449,21 @@ mod login_reliability_tests {
             .unwrap()
             .expect("multi-ship session must also authenticate on ship B");
         assert_eq!(acct_a_on_b.active_ship_id(), Some(ship_b));
+        assert!(handover_session(&file, ship_a, &acct_a, 1000));
+        assert!(!handover_session(&file, ship_b, &acct_a_on_b, 1000));
+        assert!(!handover_session(&file, ship_a, &acct_a, acct_a.expires()));
+        let unpinned = VerifiedAccount::from_authenticated_account(user_a, acct_a.expires())
+            .unwrap().with_ships(ship_a, vec![ship_a, ship_b]);
+        assert!(!handover_session(&file, ship_a, &unpinned, 1000));
+
+        let mut revoked: SessionFile = serde_json::from_value(serde_json::json!({
+            "sessions": [{"user":user_a, "ship":ship_a, "ship_ids":[ship_b],
+                "hash":token_hash(&tok_a).to_vec(), "expires":acct_a.expires(), "active":false}]
+        })).unwrap();
+        assert!(!handover_session(&revoked, ship_a, &acct_a, 1000));
+        revoked.sessions[0].active = true;
+        revoked.sessions[0].user = user_b;
+        assert!(!handover_session(&revoked, ship_a, &acct_a, 1000));
 
         // Session for ship B only must return None (401) on ship A, not Err (503).
         assert!(
@@ -964,3 +1473,7 @@ mod login_reliability_tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "live", feature = "native-grid"))]
+#[path = "native_pilot_directory_qualification.rs"]
+mod native_pilot_directory_qualification;

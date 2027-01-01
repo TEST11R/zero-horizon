@@ -390,6 +390,7 @@ mod tests {
 }
 
 pub mod ship;
+pub mod ship_invitation;
 pub mod inventory;
 
 pub mod safety;

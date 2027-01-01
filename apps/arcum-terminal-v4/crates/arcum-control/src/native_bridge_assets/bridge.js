@@ -95,12 +95,227 @@ async function collectPages(path,first,load){
 function field(target,label,value){el(target).append(node('dt',label),node('dd',value));}
 function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
 function clearInventory(){if(inventoryRequest){inventoryRequest.abort();inventoryRequest=null;}inventoryData=null;selectedType='all';el('resources').replaceChildren();el('relations').replaceChildren();el('types').replaceChildren();el('boxes').replaceChildren();el('server-total').textContent='—';clearWork();}
-function clear(){resetBulkEnrollment(true);el('phase8-enroll-open').hidden=true;resetBindings.pilot=null;resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+function validDirectoryView(view,scope,master){
+ if(!view||view.ship!==scope.ship||view.policy_revision!==scope.policy_revision||
+    !Number.isSafeInteger(view.fence)||view.fence<=0||
+    !Array.isArray(view.pilots)||view.pilots.length>256||
+    !Array.isArray(view.revoked)||view.revoked.length>256||
+    !Number.isSafeInteger(view.revoked_total)||view.revoked_total<view.revoked.length||
+    view.revoked.length!==Math.min(256,view.revoked_total)||
+    !Array.isArray(view.pending)||view.pending.length>128)return false;
+ const ids=new Set(),activeUsers=new Set(),invites=new Set();
+ const membership=(p,active)=>{
+  if(!p||!uuid(p.id)||!uuid(p.user_id)||p.ship_id!==scope.ship||p.active!==active||
+     !['Master','Crew'].includes(p.role)||!['Human','AiAgent'].includes(p.pilot_kind)||
+     !Number.isSafeInteger(p.revision)||p.revision<=0||ids.has(p.id)||
+     (active&&activeUsers.has(p.user_id)))return false;
+  ids.add(p.id);
+  if(active)activeUsers.add(p.user_id);
+  return true;
+ };
+ if(!view.pilots.every(p=>membership(p,true))||!view.revoked.every(p=>membership(p,false)))return false;
+ const masters=view.pilots.filter(p=>p.role==='Master');
+ if(masters.length!==1||masters[0].user_id!==master||masters[0].pilot_kind!=='Human')return false;
+ return view.pending.every(m=>{
+  if(!m||!uuid(m.id)||!uuid(m.recipient)||!uuid(m.membership)||
+     m.ship!==scope.ship||m.issuer!==master||m.policy_revision!==scope.policy_revision||
+     m.state!=='Pending'||m.revision!==1||invites.has(m.id)||ids.has(m.membership)||
+     activeUsers.has(m.recipient)||!Number.isSafeInteger(m.issued)||m.issued<=0||
+     !Number.isSafeInteger(m.expires)||m.expires<=m.issued||m.expires-m.issued>86400||
+     Object.hasOwn(m,'digest')||Object.hasOwn(m,'secret'))return false;
+  invites.add(m.id);
+  return true;
+ });
+}
+// UI validation is not authorization. The native router rechecks the
+// operator session, Human Master, active Ship and exact policy on every call.
+const invitationFields=['id','ship','issuer','recipient','membership','policy_revision',
+ 'issued','expires','revision','state'];
+function exactFields(value,fields){
+ return value!==null&&typeof value==='object'&&!Array.isArray(value)&&
+  Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k));
+}
+function validInvitationMetadata(m,scope,master){
+ return exactFields(m,invitationFields)&&uuid(m.id)&&uuid(m.recipient)&&uuid(m.membership)&&
+  [m.id,m.ship,m.issuer,m.recipient,m.membership].every(v=>uuid(v)&&v!=='00000000-0000-0000-0000-000000000000')&&
+  new Set([m.id,m.ship,m.issuer,m.recipient,m.membership]).size===5&&
+  m.ship===scope.ship&&m.issuer===master&&m.policy_revision===scope.policy_revision&&
+  Number.isSafeInteger(m.issued)&&m.issued>0&&Number.isSafeInteger(m.expires)&&
+  m.expires>m.issued&&m.expires-m.issued<=86400;
+}
+function validIssuedInvitation(result,scope,master,request){
+ const m=result?.invitation;
+ return exactFields(result,['invitation','secret','session_issued'])&&result.session_issued===false&&
+  validInvitationMetadata(m,scope,master)&&m.state==='Pending'&&m.revision===1&&
+  m.id===request.request&&m.recipient===request.recipient&&m.expires-m.issued===request.ttl_seconds&&
+  typeof result.secret==='string'&&/^[0-9a-f]{64}$/.test(result.secret)&&result.secret!=='0'.repeat(64);
+}
+function validRevokedInvitation(result,scope,master,previous){
+ return validInvitationMetadata(result,scope,master)&&result.state==='Revoked'&&result.revision===2&&
+  invitationFields.filter(k=>k!=='revision'&&k!=='state').every(k=>result[k]===previous[k]);
+}
+function invitationReadback(view,scope,master,previous,returned,revoked){
+ if(!validDirectoryView(view,scope,master)||view.fence<previous.fence)return false;
+ const current=view.pending.find(m=>m.id===returned.id);
+ return revoked?current===undefined:
+  validInvitationMetadata(current,scope,master)&&invitationFields.every(k=>current[k]===returned[k]);
+}
+let directoryShip=null,directoryMaster=null,directoryRequest=0;
+let directoryView=null,directoryOperation=null,directorySecretTimer=null;
+function directoryPage(){return page==='bridge';}
+function clearInvitationDisclosure(){
+ clearTimeout(directorySecretTimer);directorySecretTimer=null;
+ el('directory-invite-secret').value='';el('directory-invite-secret').type='password';
+ el('directory-invite-id').textContent='';el('directory-invite-reveal').textContent='Reveal secret';
+ el('directory-invite-disclosure').hidden=true;
+}
+function directoryControls(){
+ const visible=directoryPage()&&!!directoryShip&&uuid(directoryMaster);
+ el('pilot-directory').hidden=!visible;
+ const current=visible&&!!directoryView;
+ const busy=!!directoryOperation;
+ el('directory-refresh').disabled=!visible||busy;
+ el('directory-invite-form').hidden=!current;
+ el('directory-invite-recipient').disabled=!current||busy;
+ el('directory-invite-ttl').disabled=!current||busy;
+ el('directory-invite-submit').disabled=!current||busy;
+ for(const button of el('directory-results').querySelectorAll('button[data-invitation-revoke]')){
+  button.disabled=!current||busy;
+ }
+}
+function resetDirectory(){
+ ++directoryRequest;directoryView=null;clearInvitationDisclosure();
+ el('directory-results').replaceChildren();el('directory-action-state').textContent='';
+ el('directory-invite-recipient').value='';el('directory-invite-ttl').value='300';
+ directoryControls();
+}
+function currentDirectory(op){
+ return directoryOperation===op&&op.seq===directoryRequest&&directoryPage()&&!document.hidden&&
+  directoryShip===op.scope&&directoryMaster===op.master;
+}
+function beginDirectory(){
+ if(directoryOperation||!directoryPage()||!directoryShip||!uuid(directoryMaster))return null;
+ const op={scope:directoryShip,master:directoryMaster,seq:++directoryRequest};
+ directoryOperation=op;clearInvitationDisclosure();directoryControls();
+ return op;
+}
+function finishDirectory(op){
+ if(directoryOperation===op)directoryOperation=null;
+ directoryControls();
+}
+async function directoryPost(path,body,status){
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ try{
+  const response=await fetch(path,{method:'POST',credentials:'same-origin',cache:'no-store',
+   redirect:'error',signal:controller.signal,headers:{'Content-Type':'application/json','Accept':'application/json'},
+   body:JSON.stringify(body)});
+  if(response.status!==status)throw Error('Native directory action refused');
+  return await response.json();
+ }finally{clearTimeout(timer);}
+}
+async function readDirectory(op){
+ const view=await directoryPost('/v4/ship/pilots/directory',op.scope,200);
+ if(!currentDirectory(op)||!validDirectoryView(view,op.scope,op.master))throw Error('Directory scope changed');
+ return view;
+}
+function renderDirectory(view){
+ directoryView=view;const out=el('directory-results');
+ out.replaceChildren(node('h3','Active Pilots'));
+ for(const p of view.pilots)out.append(node('p',p.user_id+' · '+p.role+' · '+(p.pilot_kind==='AiAgent'?'AI':'Human')));
+ out.append(node('h3','Revoked memberships'));
+ if(!view.revoked_total)out.append(node('p','No revoked memberships.'));
+ else{
+  out.append(node('p','Showing '+view.revoked.length+' of '+view.revoked_total+' revoked membership records.'));
+  for(const p of view.revoked)out.append(node('p',p.user_id+' · former rank '+p.role+' · '+(p.pilot_kind==='AiAgent'?'AI':'Human')+' · Revoked'));
+ }
+ out.append(node('h3','Pending Human invitations'));
+ if(!view.pending.length)out.append(node('p','No pending invitations.'));
+ for(const m of view.pending){
+  const row=node('div');
+  row.append(node('p',m.recipient+' · expires '+new Date(m.expires*1000).toLocaleString()));
+  const revoke=node('button','Revoke invitation');revoke.type='button';
+  revoke.dataset.invitationRevoke=m.id;
+  revoke.addEventListener('click',()=>revokeDirectoryInvitation(m.id));
+  row.append(revoke);out.append(row);
+ }
+ directoryControls();
+}
+function directoryUnavailable(op,text){
+ if(!currentDirectory(op))return;
+ directoryView=null;clearInvitationDisclosure();el('directory-results').replaceChildren();
+ el('directory-action-state').textContent=text;directoryControls();
+}
+el('directory-refresh').onclick=async()=>{
+ const op=beginDirectory();if(!op)return;
+ el('directory-action-state').textContent='Reading current membership…';
+ directoryView=null;directoryControls();
+ try{const view=await readDirectory(op);if(!currentDirectory(op))return;renderDirectory(view);el('directory-action-state').textContent='Current membership read.';}
+ catch{directoryUnavailable(op,'Directory unavailable. Refresh the Ship and try again.');}
+ finally{finishDirectory(op);}
+};
+el('directory-invite-form').onsubmit=async event=>{
+ event.preventDefault();
+ const previous=directoryView;
+ if(!previous||directoryOperation||!directoryPage())return;
+ const recipient=el('directory-invite-recipient').value.trim().toLowerCase();
+ const ttl=Number(el('directory-invite-ttl').value);
+ if(!uuid(recipient)||recipient==='00000000-0000-0000-0000-000000000000'||
+  previous.pilots.some(p=>p.user_id===recipient)||previous.pending.some(m=>m.recipient===recipient)||
+  ![300,900,3600,86400].includes(ttl)){
+  el('directory-action-state').textContent='Enter an uninvited account UUID and choose a permitted lifetime.';return;
+ }
+ const op=beginDirectory();if(!op)return;
+ el('directory-action-state').textContent='Issuing one-use invitation…';
+ try{
+  const request={...op.scope,request:crypto.randomUUID(),recipient,ttl_seconds:ttl};
+  const result=await directoryPost('/v4/ship/invitations/issue',request,201);
+  if(!currentDirectory(op)||!validIssuedInvitation(result,op.scope,op.master,request))throw Error('Unconfirmed issuance');
+  const view=await readDirectory(op);
+  if(!currentDirectory(op)||!invitationReadback(view,op.scope,op.master,previous,result.invitation,false))throw Error('Unconfirmed issuance readback');
+  renderDirectory(view);
+  el('directory-invite-recipient').value='';
+  el('directory-invite-id').textContent=result.invitation.id;
+  el('directory-invite-secret').value=result.secret;
+  el('directory-invite-disclosure').hidden=false;
+  directorySecretTimer=setTimeout(clearInvitationDisclosure,60000);
+  el('directory-action-state').textContent='Invitation issued and independently read back. Disclose once to the intended recipient; no account or session was created.';
+ }catch{directoryUnavailable(op,'Issuance not confirmed. Refresh the directory before acting again. A committed invitation secret cannot be recovered.');}
+ finally{finishDirectory(op);}
+};
+async function revokeDirectoryInvitation(id){
+ const previous=directoryView;
+ const target=previous?.pending.find(m=>m.id===id);
+ if(!target||directoryOperation||!directoryPage())return;
+ if(!window.confirm('Revoke this exact pending Human invitation?'))return;
+ const op=beginDirectory();if(!op)return;
+ el('directory-action-state').textContent='Revoking pending invitation…';
+ try{
+  const request={...op.scope,invitation:target.id,request:crypto.randomUUID()};
+  const result=await directoryPost('/v4/ship/invitations/revoke',request,200);
+  if(!currentDirectory(op)||!validRevokedInvitation(result,op.scope,op.master,target))throw Error('Unconfirmed revocation');
+  const view=await readDirectory(op);
+  if(!currentDirectory(op)||!invitationReadback(view,op.scope,op.master,previous,result,true))throw Error('Unconfirmed revocation readback');
+  renderDirectory(view);el('directory-action-state').textContent='Invitation revoked and read back.';
+ }catch{directoryUnavailable(op,'Revocation not confirmed. Refresh the directory before acting again.');}
+ finally{finishDirectory(op);}
+}
+window.addEventListener('pagehide',resetDirectory);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)resetDirectory();});
+el('directory-invite-close').onclick=clearInvitationDisclosure;
+el('directory-invite-reveal').onclick=()=>{
+ const field=el('directory-invite-secret');
+ if(!field.value||el('directory-invite-disclosure').hidden)return;
+ field.type=field.type==='password'?'text':'password';
+ el('directory-invite-reveal').textContent=field.type==='password'?'Reveal secret':'Hide secret';
+};
+function clear(){directoryShip=null;directoryMaster=null;resetDirectory();resetBulkEnrollment(true);el('phase8-enroll-open').hidden=true;resetBindings.pilot=null;resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
 function status(text,error=false){el('status').textContent=text;el('status').className=error?'error':'';}
 function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
 function isServer(r){return r.resource_type.id==='server';}
 function closeMenu(){if(menu){menu.remove();menu=null;}}
-function navigate(p){resetBulkEnrollment(true);resetBindings();closeMenu();page=p;el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],gateway:['Gateway','Connectors, encrypted Vault credentials, MCP / API Gateway, and per-Pilot grants.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace for servers, subscription plans, and commercial acquisition records.'],radio:['Radio','Timeline broadcasts, Ship chats, Pilot inbox, and content-addressed Cloud Blobs.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();updateBulkEnrollment();}
+function navigate(p){resetBulkEnrollment(true);resetBindings();closeMenu();page=p;resetDirectory();el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],gateway:['Gateway','Connectors, encrypted Vault credentials, MCP / API Gateway, and per-Pilot grants.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace for servers, subscription plans, and commercial acquisition records.'],radio:['Radio','Timeline broadcasts, Ship chats, Pilot inbox, and content-addressed Cloud Blobs.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();updateBulkEnrollment();}
 function renderTypes(){el('server-total').textContent=inventoryData?inventoryData.resources.filter(isServer).length:'—';el('types').replaceChildren();el('boxes').replaceChildren();if(!inventoryData)return;const counts=new Map();for(const r of inventoryData.resources)counts.set(key(r),(counts.get(key(r))||0)+1);for(const [t,count] of [['all',inventoryData.resources.length],...counts.entries()]){const name=t==='all'?'All resources':t;const select=()=>{selectedType=t;renderTypes();renderResources();};const b=node('button',name+' · '+count,t===selectedType?'selected':'');b.type='button';b.setAttribute('aria-pressed',String(t===selectedType));b.addEventListener('click',select);el('types').append(b);if(t!=='all'){const box=node('button',undefined,'box-type'+(t===selectedType?' selected':''));box.append(node('span','▧','cube'),node('strong',t.split(' / ')[0]),node('span',count+' resources','meta'));box.addEventListener('click',select);el('boxes').append(box);}}}
 function quickActions(r,wrap){closeMenu();const m=node('div',undefined,'quick-menu');menu=m;m.append(node('strong',r.name),node('p',key(r),'meta'),node('h3','WORKSPACE'));const open=node('button','↗ Open workspace');open.addEventListener('click',()=>{closeMenu();workspace(r);});m.append(open);for(const {tab:t,label,id} of modulesFor(r)){const b=node('button',label);b.dataset.inventoryModule=id;b.addEventListener('click',()=>{closeMenu();workspace(r,t);el('workspace-title').scrollIntoView({block:'nearest'});});m.append(b);}const copy=node('button','▧ Copy resource name');copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(r.name);copy.textContent='Copied';}catch(e){copy.textContent='Clipboard unavailable';}});m.append(copy);if(isServer(r)&&!el('enroll-open').hidden){const renew=node('button','Renew access token');renew.addEventListener('click',()=>{closeMenu();el('enroll-open').click();el('enroll-target').value=r.id;});m.append(renew);}wrap.append(m);}
 function renderResources(){closeMenu();el('resources').replaceChildren();if(!inventoryData)return;const q=el('search').value.trim().toLowerCase();const rows=inventoryData.resources.filter(r=>(page!=='servers'||isServer(r))&&(selectedType==='all'||key(r)===selectedType)&&(!q||(r.name+' '+key(r)).toLowerCase().includes(q)));for(const r of rows){const wrap=node('div',undefined,'resource-wrap'+(selected===r.id?' selected':''));const card=node('button',undefined,'resource');card.type='button';card.setAttribute('aria-pressed',String(selected===r.id));card.append(node('span','▥','cube'),node('strong',r.name),node('div',key(r),'meta'),node('div','Revision '+r.revision,'meta'));card.addEventListener('click',()=>workspace(r));const quick=node('button','…','quick');quick.setAttribute('aria-label','Quick options for '+r.name);quick.addEventListener('click',e=>{e.stopPropagation();quickActions(r,wrap);});wrap.append(card,quick);el('resources').append(wrap);}if(!rows.length)el('resources').append(node('p','No matching visible resources.'));}
@@ -169,6 +384,9 @@ async function refreshJobs(announce=false){
 }
 function showOrders(v){el('orders').replaceChildren();for(const o of v.orders){const tr=node('tr');const currency=String.fromCharCode(...o.currency);for(const t of [o.id,o.term,o.amount_minor+' '+currency,date(o.starts),date(o.ends),o.state,o.budget_held?'Held':'Not held'])tr.append(node('td',t));el('orders').append(tr);}el('orders-state').textContent=v.orders.length?v.orders.length+' own acquisitions':'No own acquisitions recorded.';}
 async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;resetBindings.pilot=s.pilot_id;el('enroll-open').hidden=s.role!=='Master';updateBulkEnrollment();el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
+ if(s.role==='Master'&&s.pilot_kind==='Human'&&uuid(s.pilot_id)&&Number.isSafeInteger(s.policy_revision)&&s.policy_revision>0){
+  directoryShip={ship:s.ship,policy_revision:s.policy_revision};directoryMaster=s.pilot_id;resetDirectory();
+ }
  if(!Array.isArray(s.grants)||!Number.isSafeInteger(s.fence)||s.fence<=0)throw Error('Invalid Ship authority view');const available=s.grants.filter(x=>x.capability==='InventoryRead'&&uuid(x.id));for(const a of available){const o=node('option',grantTitle(a));o.value=a.id;el('grant').append(o);}el('grant').disabled=!available.length;status('Ship loaded');await inventory();if(seq!==gen)return;
  await refreshJobs();
  if(seq!==gen)return;try{const ent=await get('/v4/ship/entitlements',{controller});if(seq!==gen)return;if(ent.ship_id===shipId){const tierNames={base_local:'Base / Local',standard_10g:'Standard (10 GB)',level3_pro_50g:'Level 3 Pro (50 GB)'};const execNames={local_direct:'Local / Direct (IP 1 -> IP 2)',level3_backend_executor:'Level 3 Backend Server Executors'};const fmtB=b=>b>=1073741824?(b/1073741824).toFixed(b%1073741824?1:0)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?(b/1024).toFixed(1)+' KB':b+' B';field('ship','Plan',tierNames[ent.plan_tier]||ent.plan_tier);field('ship','Cloud storage',fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes));field('ship','Inventory',ent.inventory_used+' / '+ent.inventory_limit);field('ship','Executor tier',execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed);if(el('term-plan'))el('term-plan').textContent=tierNames[ent.plan_tier]||ent.plan_tier;if(el('term-storage'))el('term-storage').textContent=fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes);if(el('term-inventory'))el('term-inventory').textContent=ent.inventory_used+' / '+ent.inventory_limit;if(el('term-executor'))el('term-executor').textContent=execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed;}}catch(_){}
@@ -776,8 +994,17 @@ el('radio-blob-form')?.addEventListener('submit',async e=>{
    return [when(x.created_at),name(x.source_server_id)+':'+x.source_path,name(x.dest_server_id)+':'+x.dest_path,modeName(x.executor_mode),x.status,x.bytes_transferred,x.note,action];
   }),8,'No server transfers yet.');
  }
+ function validActivityView(e,a,ship){
+  return !!e&&!!a&&e.ship===ship&&a.ship===ship&&Array.isArray(e.events)&&Array.isArray(a.approvals)&&
+   e.events.every(v=>v&&v.ship_id===ship&&['Human','AiAgent'].includes(v.actor_kind))&&
+   a.approvals.every(v=>v&&v.ship_id===ship);
+ }
  async function loadActivity(){
+  const currentShip=shipId;
+  el('p6-events').replaceChildren();el('p6-approval-history').replaceChildren();
   const [e,a]=await Promise.all([api('/v4/events'),api('/v4/approvals')]);
+  if(shipId!==currentShip||document.body.dataset.page!=='activity')return;
+  if(!validActivityView(e,a,currentShip))throw Error('Invalid Activity scope');
   rows('p6-events',e.events.map(x=>[when(x.created_at),x.topic,x.summary,short(x.actor_pilot_id)+' ('+x.actor_kind+')',short(x.authorized_by_master_id)]),5,'No Ship events yet.');
   rows('p6-approval-history',a.approvals.map(x=>[when(x.created_at),x.action_kind,x.target_summary,short(x.acted_by_pilot_id||x.requested_by_pilot_id),x.status,short(x.decided_by_master_id),x.decision_note]),7,'No approval history yet.');
  }

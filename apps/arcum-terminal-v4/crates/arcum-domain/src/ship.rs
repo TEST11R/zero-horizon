@@ -142,6 +142,10 @@ impl ShipMemberships {
             members,
         })
     }
+    /// Native admission must reject reuse of active or revoked membership IDs.
+    pub(crate) fn contains_membership_id(&self, id: Uuid) -> bool {
+        self.members.iter().any(|member| member.id == id)
+    }
     /// Caller authentication is external. Membership does not imply resource grants.
     pub fn select(&self, authenticated_user: Uuid) -> Result<ShipContext, ShipError> {
         let m = self

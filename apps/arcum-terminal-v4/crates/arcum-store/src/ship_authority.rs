@@ -793,6 +793,7 @@ pub mod server;
 
 pub mod connectors;
 pub mod automation;
+pub mod invitation;
 
 #[cfg(test)]
 mod phase7_tests {
