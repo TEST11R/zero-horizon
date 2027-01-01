@@ -85,5 +85,98 @@ class Proposal(unittest.TestCase):
         with self.assertRaises(ValueError):
             proposal.pinned_doc(p,"0"*64)
 
+
+    def reset_ordinary_inputs(self):
+        self.mounts = {name: copy.deepcopy(self.plan["mounts"][name]) for name in proposal.ORDINARY}
+        self.witness = copy.deepcopy(self.plan["ordinary"])
+        self.readback = {
+            "mounts": copy.deepcopy(self.mounts),
+            "ordinary": copy.deepcopy(self.witness),
+            "tables": {name: copy.deepcopy(self.plan["tables"][name]) for name in proposal.ORDINARY},
+            "serving_authorized": False,
+            "vault_session_opened": False,
+        }
+
+    def test_every_ordinary_lane_required_in_all_independent_inputs(self):
+        # Matching incomplete documents must not become valid merely because
+        # independently supplied mount/readback or witness/readback agree.
+        for lane in proposal.ORDINARY:
+            for field in ("mounts", "ordinary", "tables"):
+                with self.subTest(lane=lane, field=field):
+                    self.reset_ordinary_inputs()
+                    self.readback[field].pop(lane)
+                    if field == "mounts":
+                        self.mounts.pop(lane)
+                    elif field == "ordinary":
+                        self.witness.pop(lane)
+                    self.assert_refused()
+
+    def test_no_vault_or_unrecognized_ordinary_lane_even_when_inputs_agree(self):
+        for name in ("vault", "unknown"):
+            for field in ("mounts", "ordinary", "tables"):
+                with self.subTest(name=name, field=field):
+                    self.reset_ordinary_inputs()
+                    value = copy.deepcopy(self.readback[field]["ship"])
+                    self.readback[field][name] = value
+                    if field == "mounts":
+                        self.mounts[name] = copy.deepcopy(value)
+                    elif field == "ordinary":
+                        self.witness[name] = copy.deepcopy(value)
+                    self.assert_refused()
+
+    def test_crossed_complete_lane_documents_refused_even_if_readback_matches(self):
+        for lane in proposal.ORDINARY:
+            other = next(n for n in proposal.ORDINARY if n != lane)
+            with self.subTest(lane=lane, other=other):
+                self.reset_ordinary_inputs()
+                self.mounts[lane] = copy.deepcopy(self.mounts[other])
+                self.readback["mounts"] = copy.deepcopy(self.mounts)
+                self.assert_refused()
+        # Preserve all four paths yet cross a route identity: the signed
+        # source lane's expected scope, not path presence, is authoritative.
+        self.reset_ordinary_inputs()
+        self.mounts["ship"]["pin"]["route_identity"] = copy.deepcopy(
+            self.mounts["admin"]["pin"]["route_identity"]
+        )
+        self.readback["mounts"] = copy.deepcopy(self.mounts)
+        self.assert_refused()
+
+    def test_incomplete_duplicate_or_crossed_table_witness_refused(self):
+        for lane in proposal.ORDINARY:
+            for variant in ("omit", "duplicate", "wrong_name"):
+                with self.subTest(lane=lane, variant=variant):
+                    self.reset_ordinary_inputs()
+                    entries = self.witness[lane]
+                    if variant == "omit":
+                        entries.pop()
+                    elif variant == "duplicate":
+                        entries[-1] = copy.deepcopy(entries[0])
+                    else:
+                        entries[-1]["name"] = "unapproved-table"
+                    self.readback["ordinary"] = copy.deepcopy(self.witness)
+                    self.assert_refused()
+        self.reset_ordinary_inputs()
+        self.witness["enrollment_generation"] += 1
+        self.readback["ordinary"] = copy.deepcopy(self.witness)
+        self.assert_refused()
+
+    def test_readback_must_remain_nonserving_and_not_open_vault(self):
+        for flag in ("serving_authorized", "vault_session_opened"):
+            with self.subTest(flag=flag):
+                self.reset_ordinary_inputs()
+                self.readback[flag] = True
+                self.assert_refused()
+
+    def test_complete_ordinary_proposal_shape_no_stage_side_effects(self):
+        self.reset_ordinary_inputs()
+        prepared = json.loads(self.prepare())
+        self.assertEqual(set(prepared["ordinary"]), {"enrollment_generation", *proposal.ORDINARY})
+        self.assertEqual(set(prepared["mounts"]), {*proposal.ORDINARY, "vault"})
+        self.assertEqual(set(self.readback["mounts"]), set(proposal.ORDINARY))
+        self.assertEqual(set(self.readback["tables"]), set(proposal.ORDINARY))
+        self.assertEqual(prepared["ordinary"], self.witness)
+        self.assertEqual({lane: prepared["mounts"][lane] for lane in proposal.ORDINARY}, self.mounts)
+        self.assertFalse(self.f.dest.exists())
+
 if __name__ == "__main__":
     unittest.main()

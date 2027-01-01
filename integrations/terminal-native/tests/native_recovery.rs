@@ -236,6 +236,15 @@ fn reports(
         .inspect(host, current, &ordinary, &live, &mut *next)
         .unwrap();
     assert!(exact.all_exact);
+    assert!(exact.all_content_exact);
+    let digest_report = serde_json::to_value(&exact).unwrap();
+    for table in digest_report["tables"].as_array().unwrap() {
+        assert_eq!(table["content_comparison"], "exact");
+        assert_eq!(table["source_content"], table["destination_content"]);
+        assert_eq!(table["source_content"]["row_count"], 2);
+        assert_eq!(table["source_content"]["sha256"].as_str().unwrap().len(), 64);
+    }
+    assert!(!digest_report.to_string().contains("secret-fixture"));
     invoke(&spec, true);
     let (path, original, version) = ship_fixture.unwrap();
     let ep = live.ship.endpoint();
@@ -255,6 +264,8 @@ fn reports(
     )
     .unwrap();
     assert_eq!(result["all_exact"], false);
+    assert_eq!(result["all_content_exact"], false);
+    assert_eq!(result["tables"][0]["content_comparison"], "content_mismatch");
     assert_eq!(result["tables"][0]["reference_count"], 1);
     assert_eq!(
         result["tables"][0]["comparison"],

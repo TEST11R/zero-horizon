@@ -23,9 +23,138 @@ struct Pin {
 #[derive(Serialize)]
 pub struct Report {
     pub all_exact: bool,
+    pub all_content_exact: bool,
     issued: u64,
     expires: u64,
     tables: Vec<Value>,
+}
+
+
+const CONTENT_MAX_ROWS: usize = 256;
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ContentDigest { row_count: usize, sha256: String }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentFailure { ProjectionRefused, InvalidPage, RowLimit, InvalidRow }
+impl ContentFailure {
+    fn diagnostic(self) -> &'static str {
+        match self {
+            Self::ProjectionRefused => "projection_refused",
+            Self::InvalidPage => "invalid_projection_page",
+            Self::RowLimit => "destination_row_limit",
+            Self::InvalidRow => "invalid_projection_row",
+        }
+    }
+}
+type ContentResult<T> = std::result::Result<T, ContentFailure>;
+
+struct ContentHasher {
+    hash: sha2::Sha256,
+    width: usize,
+    count: usize,
+    last: u64,
+}
+impl ContentHasher {
+    fn new(table: u64, revision: u64, width: usize) -> Self {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        hash.update(b"ZH-terminal-ordinary-table-content-v1\0");
+        hash.update(table.to_be_bytes());
+        hash.update(revision.to_be_bytes());
+        hash.update((width as u64).to_be_bytes());
+        Self { hash, width, count: 0, last: 0 }
+    }
+    fn row(&mut self, row: &libssdb::client::ProjectedRow) -> ContentResult<()> {
+        use sha2::Digest as _;
+        if self.count >= CONTENT_MAX_ROWS {
+            return Err(ContentFailure::RowLimit);
+        }
+        if row.row <= self.last || row.version == 0 || row.values.len() != self.width {
+            return Err(ContentFailure::InvalidRow);
+        }
+        self.hash.update([1]);
+        self.hash.update(row.row.to_be_bytes());
+        self.hash.update(row.version.to_be_bytes());
+        for value in &row.values {
+            match value {
+                Scalar::Null => self.hash.update([0]),
+                Scalar::Boolean(v) => self.hash.update([1, u8::from(*v)]),
+                Scalar::Integer(v) => {
+                    self.hash.update([2]);
+                    self.hash.update(v.to_be_bytes());
+                }
+                Scalar::Text(v) => {
+                    self.hash.update([3]);
+                    self.hash.update((v.len() as u64).to_be_bytes());
+                    self.hash.update(v.as_bytes());
+                }
+                Scalar::Bytes(v) => {
+                    self.hash.update([4]);
+                    self.hash.update((v.len() as u64).to_be_bytes());
+                    self.hash.update(v);
+                }
+                Scalar::Reference(v) => {
+                    self.hash.update([5]);
+                    self.hash.update(v.building);
+                    self.hash.update(v.flat);
+                    self.hash.update(v.epoch.to_be_bytes());
+                    self.hash.update(v.table.to_be_bytes());
+                    self.hash.update(v.row.to_be_bytes());
+                    self.hash.update(v.version.to_be_bytes());
+                }
+            }
+        }
+        self.last = row.row;
+        self.count += 1;
+        Ok(())
+    }
+    fn finish(mut self) -> ContentDigest {
+        use sha2::Digest as _;
+        self.hash.update([0]);
+        self.hash.update((self.count as u64).to_be_bytes());
+        ContentDigest { row_count: self.count, sha256: format!("{:x}", self.hash.finalize()) }
+    }
+}
+fn source_content(source: &Source, table: u64, revision: u64, width: usize) -> ContentResult<ContentDigest> {
+    let mut hash = ContentHasher::new(table, revision, width);
+    for (&row, value) in &source.rows {
+        hash.row(&libssdb::client::ProjectedRow {
+            row,
+            version: value.version,
+            values: value.values.iter().map(Cell::expected).collect(),
+        })?;
+    }
+    Ok(hash.finish())
+}
+fn destination_content(
+    table: u64,
+    revision: u64,
+    width: usize,
+    generation: u64,
+    mut page: impl FnMut(Option<u64>) -> ContentResult<libssdb::client::ProjectedPage>,
+) -> ContentResult<ContentDigest> {
+    let mut hash = ContentHasher::new(table, revision, width);
+    let mut after = None;
+    loop {
+        let result = page(after)?;
+        // Singleton pages stay within every positive existing record budget.
+        if result.generation != generation || result.rows.len() > 1 {
+            return Err(ContentFailure::InvalidPage);
+        }
+        for row in &result.rows {
+            hash.row(row)?;
+        }
+        match result.next_after {
+            None => return Ok(hash.finish()),
+            Some(next) if result.rows.last().is_some_and(|r| r.row == next)
+                && Some(next) != after => {
+                if hash.count >= CONTENT_MAX_ROWS {
+                    return Err(ContentFailure::RowLimit);
+                }
+                after = Some(next);
+            }
+            Some(_) => return Err(ContentFailure::InvalidPage),
+        }
+    }
 }
 
 impl Audit {
@@ -67,6 +196,7 @@ impl Audit {
         };
         let mut report = Report {
             all_exact: true,
+            all_content_exact: true,
             issued: self.issued,
             expires: self.expires,
             tables: Vec::new(),
@@ -144,7 +274,7 @@ impl Audit {
                 let data = owner_private_pinned(&path, entry.data, 262144)?;
                 files.push((path, entry.data, 262144));
                 let source: Source = serde_json::from_slice(&data).map_err(|_| Refusal::File)?;
-                if source.rows.len() > 256
+                if source.rows.len() > CONTENT_MAX_ROWS
                     || serde_json::to_vec(&source).map_err(|_| Refusal::File)? != data
                     || source
                         .rows
@@ -206,10 +336,38 @@ impl Audit {
                         "comparison_refused"
                     }
                 };
+                let source_digest = source_content(&source, source_id, revision, width)
+                    .map_err(|_| Refusal::File)?;
+                let mut content_outcome = "schema_mismatch";
+                let mut destination_digest = None;
+                if old > 0 {
+                    content_outcome = "old_epoch_reference";
+                } else if schema.id == source_id
+                    && width == usize::from(schema.columns)
+                    && revision == target.schema_revision
+                {
+                    let columns: Vec<_> = (0..width as u8).collect();
+                    match destination_content(source_id, revision, width, target.generation, |after| {
+                        self.check_time().map_err(|_| ContentFailure::ProjectionRefused)?;
+                        snapshot.page(
+                            fresh().map_err(|_| ContentFailure::ProjectionRefused)?,
+                            &columns,
+                            after,
+                            1,
+                        ).map_err(|_| ContentFailure::ProjectionRefused)
+                    }) {
+                        Ok(observed) => {
+                            content_outcome = if observed == source_digest { "exact" } else { "content_mismatch" };
+                            destination_digest = Some(observed);
+                        }
+                        Err(error) => content_outcome = error.diagnostic(),
+                    }
+                }
                 snapshot
                     .verify_current(fresh()?)
                     .map_err(|_| Refusal::Recovery)?;
                 report.all_exact &= outcome == "exact";
+                report.all_content_exact &= content_outcome == "exact";
                 let shape = if references > 0 {
                     "references_require_exact_history"
                 } else if source.rows.is_empty() {
@@ -239,7 +397,10 @@ impl Audit {
                     "lane":lane,"table":name,"source_schema":revision,"target_schema":target.schema_revision,
                     "generation":target.generation,"row_count":source.rows.len(),"version_counts":versions,
                     "reference_count":references,"old_epoch_count":old,"comparison":outcome,
-                    "insert_shape":shape,"write_authorized":false
+                    "insert_shape":shape,"content_comparison":content_outcome,
+                    "source_content":source_digest,"destination_content":destination_digest,
+                    "content_digest_format":"ZH-terminal-ordinary-table-content-v1",
+                    "write_authorized":false
                 }));
             }
         }
@@ -290,6 +451,79 @@ fn reference_counts(source: &Source, epoch: u64) -> Result<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn content_row(row: u64, version: u64, v: Scalar) -> libssdb::client::ProjectedRow {
+        libssdb::client::ProjectedRow { row, version, values: vec![v] }
+    }
+
+    fn content_page(generation: u64, next_after: Option<u64>, rows: Vec<libssdb::client::ProjectedRow>)
+        -> libssdb::client::ProjectedPage {
+        libssdb::client::ProjectedPage { generation, next_after, rows }
+    }
+
+    #[test]
+    fn content_digest_matches_independent_source_and_authenticated_page_shape() {
+        let source = Source { rows: BTreeMap::from([
+            (1, Row { version: 2, values: vec![Cell::Text("fixture-A".into())] }),
+            (9, Row { version: 5, values: vec![Cell::Integer(-17)] }),
+        ]) };
+        let expected = source_content(&source, 12, 3, 1).unwrap();
+        let actual = destination_content(12, 3, 1, 5, |after| match after {
+            None => Ok(content_page(5, Some(1), vec![content_row(1, 2, Scalar::Text("fixture-A".into()))])),
+            Some(1) => Ok(content_page(5, None, vec![content_row(9, 5, Scalar::Integer(-17))])),
+            _ => Err(ContentFailure::InvalidPage),
+        }).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.row_count, 2);
+        assert_eq!(actual.sha256.len(), 64);
+        assert!(!serde_json::to_string(&actual).unwrap().contains("fixture-A"));
+        assert_ne!(source_content(&source, 13, 3, 1).unwrap(), expected);
+        assert_ne!(source_content(&source, 12, 4, 1).unwrap(), expected);
+    }
+
+    #[test]
+    fn content_digest_distinguishes_missing_extra_values_versions_and_types() {
+        let source = Source { rows: BTreeMap::from([
+            (1, Row { version: 2, values: vec![Cell::Text("17".into())] }),
+        ]) };
+        let expected = source_content(&source, 12, 3, 1).unwrap();
+        for rows in [
+            vec![],
+            vec![content_row(1, 3, Scalar::Text("17".into()))],
+            vec![content_row(1, 2, Scalar::Integer(17))],
+            vec![content_row(1, 2, Scalar::Text("18".into()))],
+            vec![content_row(2, 2, Scalar::Text("17".into()))],
+        ] {
+            let observed = destination_content(12, 3, 1, 5, |_| Ok(content_page(5, None, rows.clone()))).unwrap();
+            assert_ne!(observed, expected);
+        }
+        let extra = destination_content(12, 3, 1, 5, |after| match after {
+            None => Ok(content_page(5, Some(1), vec![content_row(1, 2, Scalar::Text("17".into()))])),
+            Some(1) => Ok(content_page(5, None, vec![content_row(2, 3, Scalar::Null)])),
+            _ => Err(ContentFailure::InvalidPage),
+        }).unwrap();
+        assert_eq!(extra.row_count, 2);
+        assert_ne!(extra, expected);
+    }
+
+    #[test]
+    fn content_digest_refuses_stale_or_invalid_pagination_and_row_bound() {
+        assert_eq!(destination_content(12, 3, 1, 5, |_| Ok(content_page(4, None, vec![]))),
+            Err(ContentFailure::InvalidPage));
+        assert_eq!(destination_content(12, 3, 1, 5, |_| Ok(content_page(5, Some(1), vec![]))),
+            Err(ContentFailure::InvalidPage));
+        assert_eq!(destination_content(12, 3, 1, 5, |_| Ok(content_page(5, Some(9), vec![content_row(1, 2, Scalar::Null)]))),
+            Err(ContentFailure::InvalidPage));
+        assert_eq!(destination_content(12, 3, 1, 5, |_| Ok(content_page(5, Some(1), vec![content_row(1, 2, Scalar::Null)]))),
+            Err(ContentFailure::InvalidRow));
+        assert_eq!(destination_content(12, 3, 1, 5, |_| Err(ContentFailure::ProjectionRefused)),
+            Err(ContentFailure::ProjectionRefused));
+        assert_eq!(destination_content(12, 3, 1, 5, |after| {
+            let row = after.unwrap_or(0) + 1;
+            Ok(content_page(5, Some(row), vec![content_row(row, 2, Scalar::Null)]))
+        }), Err(ContentFailure::RowLimit));
+    }
+
     #[test]
     fn mixed_reference_epochs_do_not_change_source() {
         let link = |epoch| {
