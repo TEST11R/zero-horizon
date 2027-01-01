@@ -15,6 +15,7 @@ pub enum Module {
     Settlement,
     Disputes,
     Audit,
+    AccountManager,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,6 +101,7 @@ impl Grant {
             Module::Settlement => 7,
             Module::Disputes => 8,
             Module::Audit => 9,
+            Module::AccountManager => 10,
         });
         b.push(match self.action {
             Action::Read => 1,

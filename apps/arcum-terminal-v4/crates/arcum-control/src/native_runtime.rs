@@ -59,6 +59,7 @@ struct Config {
     commercial: Option<CommercialConfig>,
     vault: Option<VaultConfig>,
     radio: Option<RadioConfig>,
+    accounts: Option<AccountsConfig>,
     observation_master: Option<Uuid>,
     phase8_installer: Option<crate::native_phase8_installer::InstallerConfig>,
 }
@@ -74,6 +75,12 @@ struct VaultConfig {
     route: RackRoute,
     connection: PathBuf,
     key_path: PathBuf,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountsConfig {
+    route: RackRoute,
+    connection: PathBuf,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -993,7 +1000,8 @@ fn session_resolver(auth: Arc<Auth>) -> AmfSessionResolver {
 
 /// Shared exact native operator-session and read-only Bridge composition.
 /// The production listener and isolated no-listener qualification use this router.
-fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
+fn operator_bridge_router(mut bridge: NativeBridge, auth: Arc<Auth>) -> Router {
+    let accounts = bridge.take_accounts();
     let app: Router = bridge
         .router()
         .route(
@@ -1001,8 +1009,11 @@ fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
             post(pilot_directory)
                 .with_state(auth.clone())
                 .layer(DefaultBodyLimit::max(256)),
-        )
-        .route(
+        );
+    // The account-first profile has exactly one invitation authority. Existing
+    // native directory/audit reads remain available, but legacy bootstrap-token
+    // invitation mutations cannot create a duplicate admission path.
+    let app = if accounts.is_none() { app.route(
             "/v4/ship/invitations/issue",
             post(issue_invitation)
                 .with_state(auth.clone())
@@ -1025,8 +1036,8 @@ fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
             post(confirmed_handover)
                 .with_state(auth.clone())
                 .layer(DefaultBodyLimit::max(1024)),
-        )
-        .layer(middleware::from_fn_with_state(auth.clone(), authenticate));
+        ) } else { app };
+    let app = app.layer(middleware::from_fn_with_state(auth.clone(), authenticate));
     let public = Router::new()
         .route("/", get(login_page))
         .route("/health", get(liveness))
@@ -1038,7 +1049,12 @@ fn operator_bridge_router(bridge: NativeBridge, auth: Arc<Auth>) -> Router {
         )
         .route("/v4/signout", post(signout))
         .with_state(auth);
-    app.merge(public)
+    let app = app.merge(public);
+    match accounts {
+        Some(service) => app.merge(crate::native_accounts::user_router(service)
+            .layer(DefaultBodyLimit::max(4096))),
+        None => app,
+    }
 }
 
 async fn serve_native_inner(
@@ -1136,7 +1152,13 @@ async fn serve_native_inner(
         }
         descriptors.push(r.route);
     }
-    let routes = if cfg.vault.is_some() || cfg.radio.is_some() {
+    if let Some(a) = &cfg.accounts {
+        if a.route.scope.purpose != Purpose::ZeroAppAccounts { return Err(bad()); }
+        descriptors.push(a.route);
+    }
+    let routes = if cfg.accounts.is_some() {
+        RouteRegistry::validate_bridge_accounts_lab(descriptors)
+    } else if cfg.vault.is_some() || cfg.radio.is_some() {
         RouteRegistry::validate_bridge_lab(descriptors)
     } else if cfg.commercial.is_some() {
         RouteRegistry::validate_commercial_lab(descriptors)
@@ -1171,6 +1193,10 @@ async fn serve_native_inner(
         })
         .transpose()
         .map_err(|_| bad())?;
+    let accounts = cfg.accounts.as_ref().map(|a| {
+        arcum_store::account_store::AccountStore::open(&routes, a.route.scope, &a.connection)
+            .map(|store| Arc::new(crate::native_accounts::AccountService::new(store, cfg.https_origin.clone())))
+    }).transpose().map_err(|_| bad())?;
     eprintln!("native bridge: opening registry");
     let registry = ShipRuntimeRegistry::open(&routes, scope, &cfg.connection).map_err(|_| bad())?;
     eprintln!("native bridge: registry open");
@@ -1254,6 +1280,10 @@ async fn serve_native_inner(
         Some(r) => bridge.with_radio(r),
         None => bridge,
     };
+    let bridge = match accounts {
+        Some(a) => bridge.with_accounts(a),
+        None => bridge,
+    };
     let bridge = bridge.with_connectors(connectors);
     let bridge = match amf_factory {
         Some(factory) => bridge.with_amf_upstream(factory(session_resolver(auth.clone()))),
@@ -1311,6 +1341,89 @@ mod login_reliability_tests {
         assert!(parse_account_token(&login.token).is_none());
         login.policy_revision = Some(1);
         assert!(login.admission().is_err());
+    }
+
+    #[cfg(not(feature = "native-grid"))]
+    #[tokio::test]
+    async fn actual_account_first_router_isolated_from_operator_token_routes() {
+        use arcum_store::{
+            account_store::{AccountStore, initialize_empty_accounts_rack, TABLE},
+            mapper::{Protection, Visibility, RackIdentity},
+            ship_authority::{MEMBERSHIP_TABLE, bootstrap::{Bootstrap, initialize_empty_ship_lab}},
+        };
+        use libssdb::client::{Endpoint, provision_local};
+        use tower::ServiceExt;
+        use axum::body::Body;
+
+        let dir = std::env::temp_dir().join(format!("t4-account-composition-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        struct Lab(PathBuf);
+        impl Drop for Lab {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _lab = Lab(dir.clone());
+        let ship = Uuid::new_v4();
+        let platform = Uuid::new_v4();
+        let conn = provision_local(&dir.join("ship"), "ship", &[(MEMBERSHIP_TABLE, 6)]).unwrap();
+        let account_conn = provision_local(&dir.join("accounts"), "accounts", &[(TABLE, 6)]).unwrap();
+        let route = |tenant, purpose, path: &Path| RackRoute {
+            scope: ScopeKey { tenant, purpose, policy_revision: 1 },
+            visibility: Visibility::Private,
+            protection: Protection::Protected,
+            identity: RackIdentity::from_endpoint(&Endpoint::read(path).unwrap()),
+        };
+        let sr = route(ship, Purpose::TenantAuthority, &conn);
+        let ar = route(platform, Purpose::ZeroAppAccounts, &account_conn);
+        assert!(RouteRegistry::validate_radio_lab(vec![ar]).is_err());
+        let routes = RouteRegistry::validate_bridge_accounts_lab(vec![sr, ar]).unwrap();
+        let at = now().unwrap();
+        initialize_empty_ship_lab(&routes, sr.scope, &conn, Bootstrap {
+            master: Uuid::new_v4(), membership: Uuid::new_v4(), visibility_grant: Uuid::new_v4(),
+            reason: Uuid::new_v4(), now: at, visibility_expires: at + 3600,
+        }, true).unwrap();
+        initialize_empty_accounts_rack(&routes, ar.scope, &account_conn, true, at).unwrap();
+        let registry = ShipRuntimeRegistry::open(&routes, sr.scope, &conn).unwrap();
+        let origin = "https://t4-account-fixture.invalid";
+        let service = Arc::new(crate::native_accounts::AccountService::new(
+            AccountStore::open(&routes, ar.scope, &account_conn).unwrap(), origin.into()));
+        let bridge = NativeBridge::new(registry.clone(), BridgeCatalog {
+            types: HashSet::new(), relations: HashSet::new(), tools: Vec::new(), issuers: Vec::new(),
+        }).with_accounts(service);
+        let auth = Arc::new(Auth {
+            path: dir.join("nonexistent-operator-sessions.json"), ship, origin: origin.into(),
+            registry, recipient_verifier: None,
+            slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            login_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        });
+        let app = operator_bridge_router(bridge, auth);
+        let request = |method: &str, uri: &str, payload: serde_json::Value| {
+            Request::builder().method(method).uri(uri)
+                .header(header::ORIGIN, origin).header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string())).unwrap()
+        };
+        let anonymous = app.clone().oneshot(request("GET", "/v4/accounts/me", serde_json::json!({}))).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let register = app.clone().oneshot(request("POST", "/v4/accounts/register", serde_json::json!({
+            "handle": "fixture-account", "display_name": "Fixture account", "password": "Synthetic-Fixture-Password-123"
+        }))).await.unwrap();
+        assert_eq!(register.status(), StatusCode::CREATED);
+        let login = app.clone().oneshot(request("POST", "/v4/accounts/login", serde_json::json!({
+            "handle": "fixture-account", "password": "Synthetic-Fixture-Password-123"
+        }))).await.unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let cookie = login.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(cookie.starts_with("__Host-arcum-v4-account="));
+        let cookie = cookie.split(';').next().unwrap();
+        let me = app.clone().oneshot(Request::builder().uri("/v4/accounts/me")
+            .header(header::COOKIE, cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(me.status(), StatusCode::OK);
+        let bridge = app.clone().oneshot(Request::builder().uri("/v4/ship/bootstrap")
+            .header(header::COOKIE, cookie).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(bridge.status(), StatusCode::UNAUTHORIZED);
+        for path in ["/v4/ship/invitations/issue", "/v4/ship/invitations/revoke", "/v4/ship/invitations/redeem", "/v4/ship/invitations/handover"] {
+            let response = app.clone().oneshot(request("POST", path, serde_json::json!({}))).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[test]

@@ -238,6 +238,10 @@ impl HumanInvitation {
                 pilot_kind: PilotKind::Human,
                 active: true,
                 revision: 1,
+                // Legacy native membership cells have no registrar columns.
+                // Issuer provenance remains in the immutable invitation/audit.
+                assigned_by: None,
+                assigned_by_kind: None,
             },
         ))
     }
@@ -273,6 +277,8 @@ mod tests {
             pilot_kind: PilotKind::Human,
             active: true,
             revision: 1,
+            assigned_by: None,
+            assigned_by_kind: None,
         }
     }
 

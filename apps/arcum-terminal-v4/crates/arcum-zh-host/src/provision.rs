@@ -264,7 +264,7 @@ pub fn provision(
     }
     if !existing {
         for marker in ["host-identity", "vault.key", "admin.json", "db-ship", "db-admin",
-                       "db-commercial", "db-radio", "db-vault"] {
+                       "db-commercial", "db-radio", "db-vault", "db-accounts"] {
             if present(marker)? {
                 return Err("Terminal state exists without identity pair".into());
             }
@@ -291,6 +291,7 @@ pub fn provision(
         ensure_local_commercial_mounted(state, &ids)?;
         ensure_local_vault_mounted(state, &ids)?;
         ensure_local_radio_mounted(state, &ids)?;
+        ensure_local_accounts_mounted(state, &ids)?;
         return Ok(ids);
     }
 
@@ -701,6 +702,7 @@ pub fn provision(
     });
     write_private(&state.join("admin.json"), admin.to_string().as_bytes())
         .map_err(|e| e.to_string())?;
+    ensure_local_accounts_mounted(state, &ids)?;
     write_private(&state.join("host-identity"), &ids.host_identity).map_err(|e| e.to_string())?;
     write_private(
         &ids_path,
@@ -1531,6 +1533,54 @@ fn ensure_local_radio_mounted(state: &Path, ids: &HostIds) -> Result<(), String>
     Ok(())
 }
 
+
+/// One local-development account RACK, shared by both listeners using the
+/// same exact persisted descriptor. Never create a replacement for a partial
+/// account restoration or a changed mount. Native provisioning stays gated.
+fn ensure_local_accounts_mounted(state: &Path, ids: &HostIds) -> Result<(), String> {
+    use arcum_store::account_store::{AccountStore, TABLE, initialize_empty_accounts_rack};
+    let bridge_path = state.join("bridge.json");
+    let admin_path = state.join("admin.json");
+    let mut bridge = read_admin_json(&bridge_path)?;
+    let mut admin = read_admin_json(&admin_path)?;
+    let dir = state.join("db-accounts");
+    let connection = dir.join("apps/accounts/connection");
+    let fresh = !dir.try_exists().map_err(|e| e.to_string())?;
+    if fresh {
+        if bridge.get("accounts").is_some() || admin.get("accounts").is_some() {
+            return Err("missing persisted accounts RACK".into());
+        }
+        let created = provision_local(&dir, "accounts", &[(TABLE, 6)])
+            .map_err(|e| format!("accounts RACK: {e}"))?;
+        if created != connection { return Err("accounts descriptor path changed".into()); }
+    } else if !connection.try_exists().map_err(|e| e.to_string())? {
+        return Err("incomplete accounts RACK custody".into());
+    }
+    let route = route_for(&connection, ids.platform, Purpose::ZeroAppAccounts)?;
+    let registry = RouteRegistry::validate_accounts_lab(vec![route]).map_err(|e| format!("{e:?}"))?;
+    if fresh {
+        initialize_empty_accounts_rack(&registry, route.scope, &connection, true, now())
+            .map_err(|e| format!("accounts bootstrap: {e:?}"))?;
+    }
+    AccountStore::open(&registry, route.scope, &connection)
+        .map_err(|e| format!("accounts reopen: {e:?}"))?;
+    let expected = serde_json::json!({ "route": route, "connection": connection });
+    for config in [&bridge, &admin] {
+        if config.get("accounts").is_some_and(|mount| mount != &expected) {
+            return Err("accounts RACK mount mismatch".into());
+        }
+    }
+    if bridge.get("accounts").is_none() {
+        bridge["accounts"] = expected.clone();
+        replace_private_json(&bridge_path, &bridge)?;
+    }
+    if admin.get("accounts").is_none() {
+        admin["accounts"] = expected;
+        replace_private_json(&admin_path, &admin)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     // AI work, NOT RELEASE, not independently reviewed by a human specialist.
@@ -1542,6 +1592,26 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn account_rack_is_shared_and_idempotent_in_host_provisioning() {
+        with_provisioned_host(|ids, _, _, state| {
+            let bridge = read_admin_json(&state.join("bridge.json")).unwrap();
+            let admin = read_admin_json(&state.join("admin.json")).unwrap();
+            let mount = bridge.get("accounts").expect("account RACK mounted");
+            assert_eq!(admin.get("accounts"), Some(mount));
+            let route: RackRoute = serde_json::from_value(mount["route"].clone()).unwrap();
+            assert_eq!(route.scope.tenant, ids.platform);
+            assert_eq!(route.scope.purpose, Purpose::ZeroAppAccounts);
+            let path = std::path::PathBuf::from(mount["connection"].as_str().unwrap());
+            let registry = RouteRegistry::validate_accounts_lab(vec![route]).unwrap();
+            let store = arcum_store::account_store::AccountStore::open(&registry, route.scope, &path).unwrap();
+            assert!(store.list_accounts().unwrap().is_empty());
+            ensure_local_accounts_mounted(state, ids).unwrap();
+            assert_eq!(read_admin_json(&state.join("bridge.json")).unwrap()["accounts"], *mount);
+            assert_eq!(read_admin_json(&state.join("admin.json")).unwrap()["accounts"], *mount);
+        });
     }
 
     fn with_provisioned_host(

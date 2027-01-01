@@ -19,7 +19,8 @@ use arcum_store::{
     StoreError,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{DefaultBodyLimit, Query, State, Request},
+    middleware::{self, Next},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -51,6 +52,7 @@ struct Config {
     issuer: [u8; 32],
     sessions: PathBuf,
     sources: Vec<Source>,
+    accounts: Option<Source>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -575,7 +577,20 @@ fn authority(cfg: &Config) -> io::Result<(AdminAuthority, RouteRegistry)> {
         }
         routes.push(s.route);
     }
-    let registry = RouteRegistry::validate_admin_lab(routes).map_err(|_| bad())?;
+    if let Some(accounts) = &cfg.accounts {
+        let k = accounts.route.scope;
+        if k.purpose != Purpose::ZeroAppAccounts || k.tenant != scope.tenant
+            || k.policy_revision != scope.policy_revision
+        {
+            return Err(bad());
+        }
+        routes.push(accounts.route);
+    }
+    let registry = if cfg.accounts.is_some() {
+        RouteRegistry::validate_admin_accounts_lab(routes)
+    } else {
+        RouteRegistry::validate_admin_lab(routes)
+    }.map_err(|_| bad())?;
     let auth = AdminAuthority::open(&registry, scope, &cfg.authority.connection, cfg.issuer)
         .map_err(|_| bad())?;
     Ok((auth, registry))
@@ -596,6 +611,79 @@ pub fn import_grant(config: &Path, document: &Path) -> io::Result<()> {
     auth.install_grant(d.grant, sig, now().ok_or_else(bad)?)
         .map_err(|_| bad())
 }
+/// Bind each account action to an independently signed, exact-target platform
+/// grant. Existing read-only ShipManager grants cannot authorize mutations.
+fn account_action(path: &str, platform: Uuid) -> Option<(Action, Uuid)> {
+    let rest = path.strip_prefix("/v4/admin/")?;
+    let fields: Vec<_> = rest.split('/').collect();
+    let target = |id: &str| Uuid::parse_str(id).ok().filter(|id| !id.is_nil());
+    match fields.as_slice() {
+        ["accounts", id, "ban"] => Some((Action::Record, target(id)?)),
+        ["accounts", id, "unban"] => Some((Action::Approve, target(id)?)),
+        ["accounts", id, "level"] => Some((Action::Reconcile, target(id)?)),
+        ["hanger-applications"] => Some((Action::Read, platform)),
+        ["hanger-applications", id, "review"] => Some((Action::Review, target(id)?)),
+        ["registries", "inventory-types"] => Some((Action::Record, platform)),
+        _ => None,
+    }
+}
+
+async fn verify_account_admin(
+    State((state, platform)): State<(Arc<Admin>, Uuid)>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some((action, target)) = account_action(req.uri().path(), platform) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if action != Action::Read && !origin(req.headers(), &state) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(raw) = credential(req.headers()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(slot) = state.slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let checked = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let at = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let session = authenticate(&state, &raw, at)?;
+        for id in &session.grants {
+            let permit = match state.auth.authorize(session.operator, *id, at) {
+                Ok(p) => p,
+                Err(StoreError::Denied) => continue,
+                Err(e) => return Err(status(e)),
+            };
+            let grant = permit.grant();
+            if grant.module == Module::AccountManager && grant.action == action
+                && grant.platform == platform && grant.subject == target && grant.object == target
+            {
+                let end = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                current_session(&state, &raw, &session, end)?;
+                let current = state.auth.authorize(session.operator, *id, end).map_err(status)?;
+                if current.grant() != grant { return Err(StatusCode::CONFLICT); }
+                return Ok(session.operator);
+            }
+        }
+        Err(StatusCode::FORBIDDEN)
+    }).await;
+    match checked {
+        Ok(Ok(admin_account_id)) => {
+            req.extensions_mut().insert(crate::native_accounts::VerifiedAdmin { admin_account_id });
+            next.run(req).await
+        }
+        Ok(Err(code)) => code.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn account_admin_router(service: Arc<crate::native_accounts::AccountService>, state: Arc<Admin>, platform: Uuid) -> Router {
+    crate::native_accounts::admin_router(service)
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(middleware::from_fn_with_state((state, platform), verify_account_admin))
+}
+
 pub async fn serve_native_admin(path: &Path) -> io::Result<()> {
     let cfg: Config = read_private(path, 262144)?;
     if !cfg.bind.ip().is_loopback() || cfg.bind.port() == 0 || !valid_origin(&cfg.https_origin) {
@@ -603,6 +691,11 @@ pub async fn serve_native_admin(path: &Path) -> io::Result<()> {
     }
     sessions(&cfg.sessions)?;
     let (auth, registry) = authority(&cfg)?;
+    let accounts = cfg.accounts.as_ref().map(|a| {
+        arcum_store::account_store::AccountStore::open(&registry, a.route.scope, &a.connection)
+            .map(|store| Arc::new(crate::native_accounts::AccountService::new(store, cfg.https_origin.clone())))
+    }).transpose().map_err(|_| bad())?;
+    let platform = cfg.authority.route.scope.tenant;
     let mut sources = Vec::new();
     for s in cfg.sources {
         let k = s.route.scope;
@@ -652,7 +745,11 @@ pub async fn serve_native_admin(path: &Path) -> io::Result<()> {
         .route("/v4/admin/record", get(record))
         .route("/v4/admin/pilots", get(pilots))
         .route("/v4/admin/entitlements", get(entitlements))
-        .with_state(state);
+        .with_state(state.clone());
+    let app = match accounts {
+        Some(service) => app.merge(account_admin_router(service, state, platform)),
+        None => app,
+    };
     axum::serve(tokio::net::TcpListener::bind(cfg.bind).await?, app).await
 }
 
@@ -671,6 +768,104 @@ mod admin_origin_tests {
             );
         }
         origin_headers_allowed(&headers, EXPECTED)
+    }
+
+    #[cfg(not(feature = "native-grid"))]
+    #[tokio::test]
+    async fn actual_account_admin_router_requires_exact_signed_grant() {
+        use arcum_store::{
+            account_store::{AccountStore, initialize_empty_accounts_rack, TABLE},
+            commercial::initialize_empty_lab_rack,
+            mapper::{Protection, Visibility, ScopeKey, RackIdentity},
+        };
+        use libssdb::client::{provision_local, Endpoint};
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("t4-admin-account-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        struct Lab(PathBuf);
+        impl Drop for Lab { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
+        let _lab = Lab(dir.clone());
+        let platform = Uuid::new_v4();
+        let operator = Uuid::new_v4();
+        let conn = provision_local(&dir.join("admin"), "admin", &[("commercial-v1", 6)]).unwrap();
+        let acc_conn = provision_local(&dir.join("accounts"), "accounts", &[(TABLE, 6)]).unwrap();
+        let route = |purpose, path: &Path| RackRoute {
+            scope: ScopeKey { tenant: platform, purpose, policy_revision: 1 },
+            visibility: Visibility::Private, protection: Protection::Protected,
+            identity: RackIdentity::from_endpoint(&Endpoint::read(path).unwrap()),
+        };
+        let admin = route(Purpose::Platform, &conn);
+        let accounts = route(Purpose::ZeroAppAccounts, &acc_conn);
+        let registry = RouteRegistry::validate_admin_accounts_lab(vec![admin, accounts]).unwrap();
+        initialize_empty_lab_rack(&registry, admin.scope, &conn, true).unwrap();
+        let at = now().unwrap();
+        initialize_empty_accounts_rack(&registry, accounts.scope, &acc_conn, true, at).unwrap();
+        let key = SigningKey::from_bytes(&[9; 32]); // Synthetic fixture only.
+        let auth = AdminAuthority::open(&registry, admin.scope, &conn, key.verifying_key().to_bytes()).unwrap();
+        let read = Grant { id: Uuid::new_v4(), operator, platform,
+            module: Module::ShipManager, action: Action::Read, subject: platform, object: platform,
+            revision: 1, policy_revision: 1, expires: at + 3600, active: true };
+        let account_read = Grant { id: Uuid::new_v4(), module: Module::AccountManager, ..read.clone() };
+        let target = Uuid::new_v4();
+        let ban = Grant { id: Uuid::new_v4(), module: Module::AccountManager,
+            action: Action::Record, subject: target, object: target, ..read.clone() };
+        for grant in [&read, &account_read, &ban] {
+            auth.install_grant(grant.clone(), key.sign(&grant.signing_bytes()).to_bytes(), at).unwrap();
+        }
+        let token = [11u8; 32];
+        let path = dir.join("sessions.json");
+        let save = |grants: Vec<Uuid>| {
+            fs::write(&path, json!({ "sessions": [{ "operator": operator, "hash": token_hash(&token),
+                "expires": at + 3600, "active": true, "grants": grants }] }).to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        save(vec![read.id]);
+        let state = Arc::new(Admin { auth, sources: Vec::new(), sessions: path.clone(),
+            origin: EXPECTED.into(), slots: Arc::new(tokio::sync::Semaphore::new(1)) });
+        let store = AccountStore::open(&registry, accounts.scope, &acc_conn).unwrap();
+        use arcum_domain::zero_app_client::{AccountKind, AccountStatus, MembershipType, MembershipLevel};
+        store.register_account(target, AccountKind::Human, "fixture-ban-target", "Fixture only",
+            "Synthetic-Fixture-Password-123", MembershipType::Subscription,
+            MembershipLevel::Lvl1, at).unwrap();
+        let service = Arc::new(crate::native_accounts::AccountService::new(store.clone(), EXPECTED.into()));
+        let app = account_admin_router(service, state, platform);
+        let req = |credential: bool| {
+            let mut builder = Request::builder().uri("/v4/admin/hanger-applications");
+            if credential { builder = builder.header(header::AUTHORIZATION, format!("Bearer {}", hex::encode(token))); }
+            builder.body(Body::empty()).unwrap()
+        };
+        let anon = app.clone().oneshot(req(false)).await.unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+        let wrong = app.clone().oneshot(req(true)).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+        save(vec![read.id, account_read.id]);
+        let good = app.clone().oneshot(req(true)).await.unwrap();
+        assert_eq!(good.status(), StatusCode::OK);
+        let wrong_action = app.clone().oneshot(Request::builder().method("POST")
+            .uri(format!("/v4/admin/accounts/{platform}/ban"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", hex::encode(token)))
+            .header(header::ORIGIN, EXPECTED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}")).unwrap()).await.unwrap();
+        assert_eq!(wrong_action.status(), StatusCode::FORBIDDEN);
+        save(vec![read.id, account_read.id, ban.id]);
+        let mutation = |id| Request::builder().method("POST")
+            .uri(format!("/v4/admin/accounts/{id}/ban"))
+            .header(header::AUTHORIZATION, format!("Bearer {}", hex::encode(token)))
+            .header(header::ORIGIN, EXPECTED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"reason":"fixture only"}).to_string())).unwrap();
+        let crossed = app.clone().oneshot(mutation(platform)).await.unwrap();
+        assert_eq!(crossed.status(), StatusCode::FORBIDDEN);
+        assert_eq!(store.get_account(target).unwrap().unwrap().status, AccountStatus::Active);
+        let exact = app.clone().oneshot(mutation(target)).await.unwrap();
+        assert_eq!(exact.status(), StatusCode::OK);
+        let banned = store.get_account(target).unwrap().unwrap();
+        assert_eq!(banned.status, AccountStatus::Banned);
+        assert_eq!(banned.banned_by, Some(operator));
     }
 
     #[test]

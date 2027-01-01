@@ -10,32 +10,40 @@ pub struct RouteRegistry {
 }
 impl RouteRegistry {
     pub fn validate(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, false, false, false, false)
+        Self::validate_inner(routes, false, false, false, false, false)
     }
     /// Explicit lab-only commercial routes; the default registry stays gated.
     pub fn validate_commercial_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, true, false, false, false)
+        Self::validate_inner(routes, true, false, false, false, false)
     }
     /// Explicit lab-only vault routes (Purpose::TenantCritical + Protection::Critical).
     pub fn validate_vault_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, false, false, true, false)
+        Self::validate_inner(routes, false, false, true, false, false)
     }
     /// Explicit lab-only radio routes (Purpose::Radio + Protection::Protected).
     /// Explicit lab-only Zero App Client accounts routes (Purpose::ZeroAppAccounts + Protection::Protected).
     pub fn validate_accounts_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, false, false, false, true)
+        Self::validate_inner(routes, false, false, false, false, true)
     }
     pub fn validate_radio_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, false, false, false, true)
+        Self::validate_inner(routes, false, false, false, true, false)
     }
     /// Explicit Bridge lab routes: TenantAuthority + optional ShipCommercial + optional TenantCritical (db-vault) + optional Radio (db-radio).
     pub fn validate_bridge_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, true, false, true, true)
+        Self::validate_inner(routes, true, false, true, true, false)
     }
     /// Explicit protected laboratory profiles for platform authority, evidence,
     /// case and audit RACKs. Default and commercial-only registries stay gated.
     pub fn validate_admin_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, true, true, false, false)
+        Self::validate_inner(routes, true, true, false, false, false)
+    }
+    /// Explicitly combine the account RACK with the existing Bridge descriptors.
+    pub fn validate_bridge_accounts_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
+        Self::validate_inner(routes, true, false, true, true, true)
+    }
+    /// Explicitly combine the account RACK with existing independent admin authority.
+    pub fn validate_admin_accounts_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
+        Self::validate_inner(routes, true, true, false, false, true)
     }
     fn validate_inner(
         routes: Vec<RackRoute>,
@@ -43,16 +51,19 @@ impl RouteRegistry {
         admin: bool,
         vault: bool,
         radio: bool,
+        accounts: bool,
     ) -> Result<Self, StoreError> {
         if routes.is_empty() {
             return Err(StoreError::Denied);
         }
         for (i, r) in routes.iter().enumerate() {
             let is_vault = vault && r.scope.purpose == Purpose::TenantCritical;
-            let is_radio = radio && matches!(r.scope.purpose, Purpose::Radio | Purpose::ZeroAppAccounts);
+            let is_radio = radio && r.scope.purpose == Purpose::Radio;
+            let is_accounts = accounts && r.scope.purpose == Purpose::ZeroAppAccounts;
             let purpose_ok = r.scope.purpose == Purpose::TenantAuthority
                 || is_vault
                 || is_radio
+                || is_accounts
                 || (commercial
                     && matches!(
                         r.scope.purpose,

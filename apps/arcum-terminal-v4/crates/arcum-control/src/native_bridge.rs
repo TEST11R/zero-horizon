@@ -184,6 +184,7 @@ pub struct NativeBridge {
     vault: Option<arcum_store::vault::VaultStore>,
     radio: Option<arcum_store::radio::RadioStore>,
     accounts: Option<Arc<crate::native_accounts::AccountService>>,
+    account_first: bool,
     connectors: Option<arcum_store::ship_authority::connectors::ShipConnectorStore>,
     observations: Option<Arc<crate::native_observation::Hub>>,
     files: Option<FileAccess>,
@@ -208,6 +209,7 @@ impl NativeBridge {
             vault: None,
             radio: None,
             accounts: None,
+            account_first: false,
             connectors: None,
             amf_upstream: None,
             observations: None,
@@ -230,7 +232,11 @@ impl NativeBridge {
     }
     pub fn with_accounts(mut self, accounts: Arc<crate::native_accounts::AccountService>) -> Self {
         self.accounts = Some(accounts);
+        self.account_first = true;
         self
+    }
+    pub(crate) fn take_accounts(&mut self) -> Option<Arc<crate::native_accounts::AccountService>> {
+        self.accounts.take()
     }
     pub fn with_connectors(
         mut self,
@@ -591,6 +597,7 @@ struct JobsView {
 }
 #[derive(Serialize)]
 struct BootstrapView {
+    account_first: bool,
     #[serde(flatten)]
     ship: ShipView,
     fence: u64,
@@ -616,6 +623,7 @@ async fn bootstrap(
         }
         let ships = account_ships(&a, ctx.ship_id());
         Ok::<_, StatusCode>(BootstrapView {
+            account_first: state.account_first,
             ship: ShipView {
                 ship: ctx.ship_id(),
                 active_ship_id: ctx.ship_id(),

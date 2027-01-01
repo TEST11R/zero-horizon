@@ -42,7 +42,7 @@ export async function testInvitationUi(code,assert){
   slice('const el=','let gen=')+slice('const uuid=','const date=')+
   "let page='bridge';"+slice('function validDirectoryView(','function clear(){directoryShip=null;')+
   "return {validIssuedInvitation,validRevokedInvitation,invitationReadback,resetDirectory,"+
-  "setScope:(s,m)=>{directoryShip=s;directoryMaster=m;resetDirectory();},"+
+  "setScope:(s,m,first=false)=>{accountFirst=first;directoryShip=s;directoryMaster=m;resetDirectory();},"+
   "navigate:p=>{page=p;resetDirectory();},revokeDirectoryInvitation,view:()=>directoryView};");
  const ui=program(doc,win,fetch,{randomUUID:()=>id(next++)},
   (callback,delay)=>{const key=++tid;timers.set(key,{callback,delay});return key;},
@@ -125,7 +125,16 @@ export async function testInvitationUi(code,assert){
  // Visibility loss invalidates the current directory and controls.
  doc.hidden=true;listeners.get('visibilitychange')();
  assert.equal(el('directory-invite-secret').value,'');assert.equal(ui.view(),null);
- doc.hidden=false;ui.setScope(null,null);assert.equal(el('pilot-directory').hidden,true);
+ doc.hidden=false;
+ // Account-first mode retains read-only native directory data but cannot
+ // issue/revoke through the superseded legacy invitation endpoints.
+ ui.setScope(scope,master,true);await read({...base,fence:12,pending:[m]});
+ assert.equal(el('directory-invite-form').hidden,true);
+ assert.equal(el('directory-invite-submit').disabled,true);
+ const accountFirstCalls=calls.length;
+ await submit();await ui.revokeDirectoryInvitation(m.id);
+ assert.equal(calls.length,accountFirstCalls);
+ ui.setScope(null,null);assert.equal(el('pilot-directory').hidden,true);
  assert.equal(queue.length,0);
  return {calls:calls.length,status:'Pilot invitation UI synthetic regression passed'};
 }

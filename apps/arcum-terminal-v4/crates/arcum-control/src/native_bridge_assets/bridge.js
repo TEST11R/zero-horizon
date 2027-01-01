@@ -161,7 +161,7 @@ function invitationReadback(view,scope,master,previous,returned,revoked){
  return revoked?current===undefined:
   validInvitationMetadata(current,scope,master)&&invitationFields.every(k=>current[k]===returned[k]);
 }
-let directoryShip=null,directoryMaster=null,directoryRequest=0;
+let directoryShip=null,directoryMaster=null,directoryRequest=0,accountFirst=true;
 let directoryView=null,directoryOperation=null,directorySecretTimer=null;
 function directoryPage(){return page==='bridge';}
 function clearInvitationDisclosure(){
@@ -174,14 +174,15 @@ function directoryControls(){
  const visible=directoryPage()&&!!directoryShip&&uuid(directoryMaster);
  el('pilot-directory').hidden=!visible;
  const current=visible&&!!directoryView;
+ const legacyInvites=current&&!accountFirst;
  const busy=!!directoryOperation;
  el('directory-refresh').disabled=!visible||busy;
- el('directory-invite-form').hidden=!current;
- el('directory-invite-recipient').disabled=!current||busy;
- el('directory-invite-ttl').disabled=!current||busy;
- el('directory-invite-submit').disabled=!current||busy;
+ el('directory-invite-form').hidden=!legacyInvites;
+ el('directory-invite-recipient').disabled=!legacyInvites||busy;
+ el('directory-invite-ttl').disabled=!legacyInvites||busy;
+ el('directory-invite-submit').disabled=!legacyInvites||busy;
  for(const button of el('directory-results').querySelectorAll('button[data-invitation-revoke]')){
-  button.disabled=!current||busy;
+  button.hidden=accountFirst;button.disabled=!legacyInvites||busy;
  }
 }
 function resetDirectory(){
@@ -258,7 +259,7 @@ el('directory-refresh').onclick=async()=>{
 el('directory-invite-form').onsubmit=async event=>{
  event.preventDefault();
  const previous=directoryView;
- if(!previous||directoryOperation||!directoryPage())return;
+ if(accountFirst||!previous||directoryOperation||!directoryPage())return;
  const recipient=el('directory-invite-recipient').value.trim().toLowerCase();
  const ttl=Number(el('directory-invite-ttl').value);
  if(!uuid(recipient)||recipient==='00000000-0000-0000-0000-000000000000'||
@@ -287,7 +288,7 @@ el('directory-invite-form').onsubmit=async event=>{
 async function revokeDirectoryInvitation(id){
  const previous=directoryView;
  const target=previous?.pending.find(m=>m.id===id);
- if(!target||directoryOperation||!directoryPage())return;
+ if(accountFirst||!target||directoryOperation||!directoryPage())return;
  if(!window.confirm('Revoke this exact pending Human invitation?'))return;
  const op=beginDirectory();if(!op)return;
  el('directory-action-state').textContent='Revoking pending invitation…';
@@ -383,7 +384,7 @@ async function refreshJobs(announce=false){
  }
 }
 function showOrders(v){el('orders').replaceChildren();for(const o of v.orders){const tr=node('tr');const currency=String.fromCharCode(...o.currency);for(const t of [o.id,o.term,o.amount_minor+' '+currency,date(o.starts),date(o.ends),o.state,o.budget_held?'Held':'Not held'])tr.append(node('td',t));el('orders').append(tr);}el('orders-state').textContent=v.orders.length?v.orders.length+' own acquisitions':'No own acquisitions recorded.';}
-async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;resetBindings.pilot=s.pilot_id;el('enroll-open').hidden=s.role!=='Master';updateBulkEnrollment();el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
+async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');accountFirst=s.account_first!==false;shipId=s.ship;resetBindings.pilot=s.pilot_id;el('enroll-open').hidden=s.role!=='Master';updateBulkEnrollment();el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
  if(s.role==='Master'&&s.pilot_kind==='Human'&&uuid(s.pilot_id)&&Number.isSafeInteger(s.policy_revision)&&s.policy_revision>0){
   directoryShip={ship:s.ship,policy_revision:s.policy_revision};directoryMaster=s.pilot_id;resetDirectory();
  }
@@ -1456,7 +1457,6 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
 (function initZeroAppAccountPanel() {
   const statusEl = document.getElementById("acc-status");
   if (!statusEl) return;
-  let accountToken = null;
   let activeShipId = null;
 
   function setStatus(msg) {
@@ -1466,7 +1466,8 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
   async function api(method, url, body) {
     const headers = { "Accept": "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    if (accountToken) headers["Authorization"] = "Bearer " + accountToken;
+    // The account session is held only by the HttpOnly account cookie.
+    // Never duplicate it in a browser-readable bearer header.
     const res = await fetch(url, {
       method,
       headers,
@@ -1571,7 +1572,6 @@ el('phase8-audit-read').addEventListener('click',readAgentAudit);
         handle: fd.get("handle"),
         password: fd.get("password"),
       });
-      accountToken = data.token;
       setStatus("Signed in as " + data.account.handle + " (" + data.role + ").");
       loginForm.reset();
       await refreshMe();

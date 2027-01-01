@@ -5,7 +5,7 @@
 //! - Admin routes: ban / unban account, set membership level, review / approve / reject
 //!   Hanger applications (only approval creates a Hanger), and add extendable inventory types.
 //!
-//! Uses the same HTTPS Origin/CSRF and `__Host-arcum-v4` cookie / Bearer patterns as
+//! Uses the same HTTPS Origin/CSRF and `__Host-arcum-v4-account` cookie / Bearer patterns as
 //! `native_runtime.rs` and `native_admin.rs`.
 
 use crate::native_runtime::now;
@@ -57,18 +57,24 @@ impl AccountService {
 }
 
 fn origin_ok(headers: &HeaderMap, expected_origin: &str) -> bool {
-    if let Some(val) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if val == expected_origin {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let value = origins.next();
+    if origins.next().is_some() {
+        return false;
+    }
+    if let Some(value) = value {
+        let Ok(value) = value.to_str() else { return false; };
+        if value == expected_origin {
             return true;
         }
-        if val != "null" {
+        if value != "null" {
             return false;
         }
     }
-    headers
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"))
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let valid = sites.next().and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("same-origin"));
+    valid && sites.next().is_none()
 }
 
 fn extract_token(headers: &HeaderMap) -> Option<String> {
@@ -84,7 +90,7 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
         if let Ok(s) = h.to_str() {
             for part in s.split(';') {
                 if let Some((k, v)) = part.trim().split_once('=') {
-                    if k == "__Host-arcum-v4" {
+                    if k == "__Host-arcum-v4-account" {
                         found.push(v.trim().to_string());
                     }
                 }
@@ -356,7 +362,7 @@ async fn login(
         .unwrap_or(arcum_domain::zero_app_client::AccountRole::Spectator);
     let max_age = session.expires_at.saturating_sub(n).min(30 * 24 * 60 * 60);
     let cookie = format!(
-        "__Host-arcum-v4={raw_token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        "__Host-arcum-v4-account={raw_token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}"
     );
     let mut resp = (
         StatusCode::OK,

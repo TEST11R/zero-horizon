@@ -113,6 +113,8 @@ mod tests {
                     pilot_kind: PilotKind::Human,
                     active: true,
                     revision: 1,
+                    assigned_by: None,
+                    assigned_by_kind: None,
                 },
                 ShipMembership {
                     id: membership,
@@ -122,6 +124,8 @@ mod tests {
                     pilot_kind: kind,
                     active: true,
                     revision: 2,
+                    assigned_by: None,
+                    assigned_by_kind: None,
                 },
             ],
         )
