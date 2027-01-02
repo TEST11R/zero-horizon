@@ -1541,9 +1541,15 @@ fn ensure_local_accounts_mounted(state: &Path, ids: &HostIds) -> Result<(), Stri
     use arcum_store::account_store::{AccountStore, TABLE, initialize_empty_accounts_rack};
     let bridge_path = state.join("bridge.json");
     let admin_path = state.join("admin.json");
+    let dir = state.join("db-accounts");
+    if !bridge_path.exists() || !admin_path.exists() {
+        if dir.try_exists().map_err(|e| e.to_string())? {
+            return Err("incomplete accounts RACK custody".into());
+        }
+        return Ok(());
+    }
     let mut bridge = read_admin_json(&bridge_path)?;
     let mut admin = read_admin_json(&admin_path)?;
-    let dir = state.join("db-accounts");
     let connection = dir.join("apps/accounts/connection");
     let fresh = !dir.try_exists().map_err(|e| e.to_string())?;
     if fresh {

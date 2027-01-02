@@ -39,7 +39,7 @@ class Pickup(unittest.TestCase):
         self.path.write_text(json.dumps(self.request))
         self.pin = L.digest(self.path.read_bytes())
         self.stamp, self.request_ms = P.request_snapshot(self.parent, self.root, self.pin)
-        self.base.now = max(P.R.now_ms(), self.request_ms)
+        self.base.now = max(P.R.now_ms(), self.request_ms) + 1
         self.raw, self.sig = self.base.signed()
         self.manifest = self.root / "manifest" / "origin-manifest.json"
         self.manifest.parent.mkdir(mode=0o700)
