@@ -1,0 +1,15 @@
+{
+  "label": "AI work, NOT RELEASE, not independently reviewed by a human specialist.",
+  "repository": "TEST11R/ssdb-grid",
+  "branch": "work/grok-t4-rollback-20270102",
+  "commit": "49eeda6d5db60f32b241da6681eedbe7fb88b185",
+  "parent": "4415529fbfe93a3e628a506ffef3051b43932b70",
+  "build": "cargo build --locked --offline -p ssdb-reception --bin ssdb --bin ssdb-legacy-stage; Rust 1.89, aarch64, dev profile, debug info disabled",
+  "binary_directory": "/data/zeromium-build/grok-hourly/sr3/bin",
+  "sha256": {
+    "arcum-zh-host": "a03ef2caf4b5e278899ade3e92d223ed9f0b308e3f377c4bffcd9e66ee06d76d",
+    "grok-rehearsal": "302de20b099ddd718ecef1d1f6838abb3b8c3f996dbbd8f27bb31c1d4fea35e5",
+    "ssdb": "22710fcc5eb8d2aac60d2213185b36267370e2fdab795aef8cce625ff7717bfc",
+    "ssdb-legacy-stage": "a755e75bf66b18188cc1b3f1ccca5d031b489a4b0c25949660ceb0ea9e1864db"
+  }
+}

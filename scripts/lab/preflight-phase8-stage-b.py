@@ -31,7 +31,8 @@ V = module("critical", "prepare-phase8-critical-fence-wire.py")
 ORDINARY = ("ship", "admin", "commercial", "radio")
 LANES = (*ORDINARY, "vault")
 ORIGIN = P.ORIGIN
-NATIVE_PIN = "41aa03a132ae3c4fa1e72daa99f265605290c2e8c6be45bcefe5c1389779ba20"
+SSDB_GRID_COMMIT = "49eeda6d5db60f32b241da6681eedbe7fb88b185"
+NATIVE_PIN = "a755e75bf66b18188cc1b3f1ccca5d031b489a4b0c25949660ceb0ea9e1864db"
 ACCOUNT_PIN = "a03ef2caf4b5e278899ade3e92d223ed9f0b308e3f377c4bffcd9e66ee06d76d"
 PROTECTED = (Path("/var/lib/zero-horizon"), Path("/var/lib/zero-ssdb"),
              Path("/home/ubuntu/zeromium-owner-keys"), Path("/data/gpt-zero"), Path("/www"))
