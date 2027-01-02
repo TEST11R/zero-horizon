@@ -473,6 +473,21 @@ async fn invoke_inner(
                 VaultAction::Invoke, (ctx.ship_id(), ctx.user_id(), a.expires),
                 &binding, &record, &canonical, &q.params, n,
             );
+            #[cfg(unix)]
+            if let (Some(_), Ok(request)) = (s.vault_custody.as_ref(), intent.as_ref()) {
+                let payload = json!({"provider_id":q.provider_id,"params":q.params});
+                if let Err(reason) = automation::gate_ai(
+                    &s, &ctx, "gateway.invoke", binding.kind.canonical_provider(),
+                    payload, q.approval_id, n,
+                ) {
+                    return Ok((StatusCode::FORBIDDEN, Json(reason)).into_response());
+                }
+                if let Some(response) = dispatch_vault_custody(
+                    &s, &a, &ctx, &binding, &record, request, &q.params,
+                ) {
+                    return Ok(response);
+                }
+            }
             return Ok(error(match intent {
                 Ok(request) => request.refusal(None),
                 Err(e) => e,
@@ -597,6 +612,56 @@ fn provider_current(
     valid == Ok(true) && now().is_some_and(|at| at < deadline)
 }
 
+#[cfg(unix)]
+fn dispatch_vault_custody(
+    s: &NativeBridge,
+    a: &VerifiedAccount,
+    ctx: &ShipContext,
+    binding: &GatewayProviderBinding,
+    record: &ConnectorRecord,
+    envelope: &VaultEnvelope,
+    params: &Value,
+) -> Option<Response> {
+    use arcum_domain::vault_custody::{VaultCustodyAction, VaultCustodyError, VaultCustodyRequest};
+    let client = s.vault_custody.as_ref()?;
+    if !provider_current(s, a, ctx, binding, record, envelope.expires) {
+        return Some(error(AmfUpstreamError::Denied));
+    }
+    let payload: Vec<u8> = match serde_json::from_value(params["payload"].clone()) {
+        Ok(v) => v,
+        Err(_) => return Some(error(AmfUpstreamError::InvalidRequest)),
+    };
+    let request = VaultCustodyRequest {
+        version: 1,
+        action: match envelope.action {
+            VaultAction::Test => VaultCustodyAction::Test,
+            VaultAction::Invoke => VaultCustodyAction::Invoke,
+        },
+        ship: envelope.ship.to_string(),
+        pilot: envelope.pilot.to_string(),
+        provider: envelope.provider.to_string(),
+        credential: envelope.credential.to_string(),
+        binding_revision: envelope.binding_revision,
+        operation: envelope.operation.clone(),
+        nonce: envelope.nonce,
+        expires: envelope.expires,
+        intent: envelope.intent.0,
+        payload,
+    };
+    Some(match client.execute(&request) {
+        Ok(result) => {
+            if provider_current(s, a, ctx, binding, record, envelope.expires) {
+                private(result)
+            } else {
+                error(AmfUpstreamError::OutcomeUnknown)
+            }
+        }
+        Err(VaultCustodyError::Denied) => error(AmfUpstreamError::Denied),
+        Err(VaultCustodyError::Unavailable) => error(AmfUpstreamError::Unavailable),
+        Err(VaultCustodyError::Unknown) => error(AmfUpstreamError::OutcomeUnknown),
+    })
+}
+
 // A Vault MAC, catalogue match or RECORDER pending reservation cannot
 // substitute for witnessed consumption, isolated use and verified closure.
 // Generic AMF has no such response contract. Keep new kinds closed by default.
@@ -678,6 +743,14 @@ async fn test_provider_inner(
                 VaultAction::Test, (ctx.ship_id(), ctx.user_id(), a.expires),
                 &binding, &record, &canonical, &probe, n,
             );
+            #[cfg(unix)]
+            if let Ok(request) = intent.as_ref() {
+                if let Some(response) = dispatch_vault_custody(
+                    &s, &a, &ctx, &binding, &record, request, &probe,
+                ) {
+                    return Ok(response);
+                }
+            }
             return Ok(error(match intent {
                 Ok(request) => request.refusal(None),
                 Err(e) => e,

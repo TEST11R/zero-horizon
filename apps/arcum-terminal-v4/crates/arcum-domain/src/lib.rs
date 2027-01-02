@@ -426,3 +426,6 @@ pub mod automation;
 
 pub mod zero_app_client;
 pub mod hanger;
+
+#[cfg(unix)]
+pub mod vault_custody;

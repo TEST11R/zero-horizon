@@ -177,6 +177,8 @@ fn amf_rpc(
 }
 
 pub struct NativeBridge {
+    #[cfg(unix)]
+    vault_custody: Option<arcum_domain::vault_custody::VaultCustodyClient>,
     amf_upstream: Option<AmfUpstream>,
     registry: ShipRuntimeRegistry,
     catalog: BridgeCatalog,
@@ -195,6 +197,17 @@ pub struct NativeBridge {
     )>,
 }
 impl NativeBridge {
+    /// Explicitly configure a laboratory Vault custody broker at startup.
+    /// The default is disabled; live runtime does not install this client.
+    #[cfg(unix)]
+    pub fn with_lab_vault_custody(
+        mut self,
+        client: arcum_domain::vault_custody::VaultCustodyClient,
+    ) -> Self {
+        self.vault_custody = Some(client);
+        self
+    }
+
     /// Install the trusted Zero Horizon consumer during startup only.
     pub fn with_amf_upstream(mut self, upstream: AmfUpstream) -> Self {
         self.amf_upstream = Some(upstream);
@@ -203,6 +216,8 @@ impl NativeBridge {
 
     pub fn new(registry: ShipRuntimeRegistry, catalog: BridgeCatalog) -> Self {
         Self {
+            #[cfg(unix)]
+            vault_custody: None,
             registry,
             catalog,
             commercial: None,
