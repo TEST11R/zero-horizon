@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const LIMIT: usize = 131_072;
+/// Matches the ssdb-grid lab broker: worst-case JSON byte-array encoding fits LIMIT.
+pub const MAX_CUSTODY_PAYLOAD: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,7 +149,7 @@ impl VaultCustodyClient {
     pub fn execute(&self, request: &VaultCustodyRequest) -> Result<VaultCustodyResult, VaultCustodyError> {
         if request.version != 1
             || request.payload.is_empty()
-            || request.payload.len() > 65536
+            || request.payload.len() > MAX_CUSTODY_PAYLOAD
             || request.nonce == [0; 16]
             || request.intent == [0; 32]
             || [&request.ship, &request.pilot, &request.provider, &request.credential]
@@ -284,5 +286,31 @@ mod tests {
                 .check_socket(),
             Err(VaultCustodyError::Unavailable)
         );
+    }
+
+    #[test]
+    fn payload_limit_matches_lab_broker() {
+        let client = VaultCustodyClient::new(Path::new("/nonexistent-zh-vc/broker.sock")).unwrap();
+        let mut r = VaultCustodyRequest {
+            version: 1,
+            action: VaultCustodyAction::Test,
+            ship: "01".repeat(16),
+            pilot: "02".repeat(16),
+            provider: "06".repeat(16),
+            credential: "19".repeat(16),
+            binding_revision: 1,
+            operation: "provider.test".into(),
+            nonce: [1; 16],
+            expires: 1,
+            intent: [9; 32],
+            payload: vec![255; MAX_CUSTODY_PAYLOAD + 1],
+        };
+        // Over the limit: refused before any socket access.
+        assert_eq!(client.execute(&r), Err(VaultCustodyError::Denied));
+        // At the limit: passes validation, then the missing socket is unavailable.
+        r.payload = vec![255; MAX_CUSTODY_PAYLOAD];
+        assert_eq!(client.execute(&r), Err(VaultCustodyError::Unavailable));
+        // Worst-case encoding at the limit still fits one frame.
+        assert!(serde_json::to_vec(&r).unwrap().len() <= LIMIT);
     }
 }

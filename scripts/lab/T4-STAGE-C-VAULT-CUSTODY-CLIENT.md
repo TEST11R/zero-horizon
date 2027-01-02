@@ -10,5 +10,6 @@ Current Ship membership and provider binding are checked before dispatch and bef
 
 The client is disabled by default, and the live runtime does not install it.
 The ssdb-grid laboratory worker is in 3c606a01e4844c8bc65aedb2280b39938f19ba4c (docs/T4-LAB-CREDENTIAL-WORKER.md).
+ssdb-grid lab broker admission layer: 9f4197e; confirmed-closure binding: b2c6828. Client payload limit is 16384 bytes (MAX_CUSTODY_PAYLOAD), matching the broker.
 Still required: a broker service connecting this socket protocol to that worker, connection of the Gateway tab, and a real provider if the owner configures one.
 Stage C 4.1/4.2 therefore remains partial.
