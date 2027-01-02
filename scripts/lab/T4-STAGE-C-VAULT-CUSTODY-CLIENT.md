@@ -27,3 +27,13 @@ Cross-repository rehearsal, after building both ssdb-grid binaries and the arcum
 
 This rehearsal sends requests through the actual Gateway router in process, then through the separate broker, recorder and
 worker processes to a loopback stand-in provider. Live runtime remains disabled by default. A real provider is not configured.
+
+## Browser account acceptance (5.4)
+
+From apps/arcum-terminal-v4, run:
+    cargo test --locked --offline -p arcum-control --lib browser_account_signin_isolated_loopback -- --ignored --nocapture
+
+This creates fresh isolated racks and serves the native runtime on loopback 127.0.0.1:39446.
+Node, Playwright and Chromium are read from T4_BROWSER_TOOLS (default /data/zeromium-build/grok-hourly/tools/).
+Chromium requests for the HTTPS test origin are forwarded to that loopback runtime. Account API calls are made from a
+test-only document; the operator token is submitted through the real sign-in form. The runtime is restarted to check persistence.

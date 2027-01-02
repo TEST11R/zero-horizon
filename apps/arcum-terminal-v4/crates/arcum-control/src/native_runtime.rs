@@ -1768,3 +1768,7 @@ mod login_reliability_tests {
 #[cfg(all(test, feature = "live", feature = "native-grid"))]
 #[path = "native_pilot_directory_qualification.rs"]
 mod native_pilot_directory_qualification;
+
+#[cfg(all(test, unix, not(feature = "native-grid")))]
+#[path = "native_browser_test.rs"]
+mod browser_tests;
