@@ -62,6 +62,8 @@ struct Config {
     accounts: Option<AccountsConfig>,
     observation_master: Option<Uuid>,
     phase8_installer: Option<crate::native_phase8_installer::InstallerConfig>,
+    #[serde(default)]
+    lab_vault_broker_socket: Option<PathBuf>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1083,6 +1085,51 @@ fn operator_bridge_router(mut bridge: NativeBridge, auth: Arc<Auth>) -> Router {
     }
 }
 
+#[cfg(unix)]
+fn lab_vault_client(
+    path: &Path,
+    connection: &Path,
+    socket: &Path,
+) -> io::Result<arcum_domain::vault_custody::VaultCustodyClient> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let denied = || io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "laboratory Vault broker socket refused",
+    );
+    for p in [path, connection, socket] {
+        if !p.is_absolute() {
+            return Err(denied());
+        }
+        let actual = fs::canonicalize(p).map_err(|_| denied())?;
+        for live in ["/var/lib/zero-horizon", "/var/lib/zero-ssdb"] {
+            if p.starts_with(live) || actual.starts_with(live) {
+                return Err(denied());
+            }
+        }
+    }
+    let parent = socket.parent().ok_or_else(denied)?;
+    let d = fs::symlink_metadata(parent)?;
+    let s = fs::symlink_metadata(socket)?;
+    let uid = rustix::process::geteuid().as_raw();
+    if !d.is_dir() || d.mode() & 0o077 != 0 || d.uid() != uid
+        || fs::canonicalize(parent)? != parent
+        || !s.file_type().is_socket() || s.mode() & 0o077 != 0 || s.uid() != uid
+    {
+        return Err(denied());
+    }
+    std::os::unix::net::UnixStream::connect(socket)?;
+    arcum_domain::vault_custody::VaultCustodyClient::new(socket).map_err(|_| denied())
+}
+
+#[cfg(not(unix))]
+fn lab_vault_client(
+    _path: &Path,
+    _connection: &Path,
+    _socket: &Path,
+) -> io::Result<arcum_domain::vault_custody::VaultCustodyClient> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Unix socket required"))
+}
+
 async fn serve_native_inner(
     path: &Path,
     file_runtime: Option<Arc<dyn crate::native_files::FileRuntime>>,
@@ -1302,6 +1349,10 @@ async fn serve_native_inner(
             issuers: cfg.issuers,
         },
     );
+    let bridge = match cfg.lab_vault_broker_socket.clone() {
+        Some(socket) => bridge.with_lab_vault_custody(lab_vault_client(path, &cfg.connection, &socket)?),
+        None => bridge,
+    };
     let bridge = match commercial {
         Some(c) => bridge.with_commercial(c),
         None => bridge,

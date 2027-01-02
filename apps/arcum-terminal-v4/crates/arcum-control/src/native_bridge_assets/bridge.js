@@ -1263,7 +1263,9 @@ function providerActions(row,c,b,current,controller,master){
  if(services.length!==1)return;
  const {service,operations}=services[0];
  const health=master&&operations.find(op=>op==='health'||op==='provider.health');
- const infer=b.kind==='local_llm'&&service==='ai.local-inference'&&operations.includes('ai.infer');
+ const labVault=c.lab_vault_custody===true&&b.kind!=='local_llm';
+ const vaultInfer=labVault&&operations.includes('ai.infer');
+ const infer=(b.kind==='local_llm'&&service==='ai.local-inference'&&operations.includes('ai.infer'))||vaultInfer;
  if(!health&&!infer)return;
  const expected={ship:c.ship,pilot:c.pilot,revision:b.revision};
  const prompt=node('textarea'),limit=node('input'),buttons=[];
@@ -1280,11 +1282,11 @@ function providerActions(row,c,b,current,controller,master){
  }
  if(health)button('Test provider',health);
  if(infer){
-  const label=node('label','Local prompt'),count=node('label','Maximum tokens');
+  const label=node('label',vaultInfer?'Prompt':'Local prompt'),count=node('label','Maximum tokens');
   label.append(prompt);count.append(limit);row.append(label,count);
-  button('Run local inference','ai.infer');
+  button(vaultInfer?'Prepare Vault invocation':'Run local inference','ai.infer');
  }
- let pending=null,busy=false;
+ let pending=null,busy=false,preparedVault=null;
  function expire(){
   if(!current())return;
   const remaining=(pending?.params.expires??p.expires)-now();
@@ -1304,7 +1306,25 @@ function providerActions(row,c,b,current,controller,master){
   }
   const payload=Array.from(new TextEncoder().encode(JSON.stringify(test?{}:{prompt:prompt.value,max_tokens})));
   if(payload.length>4096){out.textContent='Encoded prompt exceeds 4096 bytes.';return;}
-  const params=pending?.params??{service,operation,payload,revision:p.revision,digest:p.digest,
+  if(labVault&&!preparedVault){
+   preparedVault={service,operation,payload,revision:p.revision,digest:p.digest,
+    expires:Math.min(p.expires,now()+120),nonce:Array.from(crypto.getRandomValues(new Uint8Array(16)))};
+   buttons.forEach((x,n)=>{
+    const ops=[];if(health)ops.push(health);if(infer)ops.push('ai.infer');
+    x.disabled=ops[n]!==operation;
+    if(ops[n]===operation)x.textContent='Submit approved Vault request';
+   });
+   prompt.disabled=limit.disabled=true;
+   out.textContent='Awaiting Vault approval. Prepare the approval for this exact request, then submit it.\n'+
+    JSON.stringify({action:test?'test':'invoke',provider_id:b.id,params:preparedVault},null,2);
+   timer=setTimeout(()=>{if(current()){
+    buttons.forEach(x=>x.disabled=true);preparedVault=null;
+    out.textContent='Expired. Read Ship providers again.';busy=true;
+   }},Math.max(0,preparedVault.expires-now())*1000);
+   return;
+  }
+  if(labVault&&preparedVault.operation!==operation)return;
+  const params=preparedVault??pending?.params??{service,operation,payload,revision:p.revision,digest:p.digest,
    expires:Math.min(p.expires,now()+120),nonce:Array.from(crypto.getRandomValues(new Uint8Array(16)))};
   if(now()>=params.expires||params.operation!==operation)return;
   if(!test)prompt.value='';
@@ -1327,6 +1347,13 @@ function providerActions(row,c,b,current,controller,master){
     busy=false;clearTimeout(timer);expire();return;
    }
    if(!response.ok)throw Error();
+   if(labVault){
+    if(result?.vault_closed!==true||!Number.isInteger(result.provider_status)||result.provider_status<100||result.provider_status>599)throw Error();
+    preparedVault=null;busy=true;clearTimeout(timer);
+    buttons.forEach(x=>x.disabled=true);
+    out.textContent='Vault closed after provider response '+result.provider_status+'. Read Ship providers again before a new action.';
+    return;
+   }
    const message=test?'AMF probe returned. Health is unverified.':await receiptText(result,params,max_tokens);
    if(!current()||now()>=params.expires)throw Error();
    if(test){

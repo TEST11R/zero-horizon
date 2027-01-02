@@ -3735,3 +3735,7 @@ mod gateway;
 #[cfg(all(test, unix, not(feature = "native-grid")))]
 #[path = "native_bridge_vault_test.rs"]
 mod vault_route_tests;
+
+#[cfg(all(test, unix, not(feature = "native-grid")))]
+#[path = "native_bridge_broker_test.rs"]
+mod broker_route_tests;

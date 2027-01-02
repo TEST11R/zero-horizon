@@ -142,7 +142,12 @@ pub(super) async fn catalog(
         }
         let canonical=upstream(&s,&a,&ctx,"amf/status",json!({})).ok().filter(|c|now().is_some_and(|n|catalogue_current(c,n)));
         if now().is_none_or(|n|n>=a.expires){return Err(StatusCode::UNAUTHORIZED);}
-        Ok::<_,StatusCode>(json!({"ship":ctx.ship_id(),"pilot":ctx.user_id(),"registered":registered,"templates":arcum_domain::connectors::builtin_connector_templates(),"platform_status":if canonical.is_some(){"current"}else{"unavailable"},"platform":canonical}))
+        let mut response=json!({"ship":ctx.ship_id(),"pilot":ctx.user_id(),"registered":registered,"templates":arcum_domain::connectors::builtin_connector_templates(),"platform_status":if canonical.is_some(){"current"}else{"unavailable"},"platform":canonical});
+        #[cfg(unix)]
+        if s.vault_custody.is_some() {
+            response["lab_vault_custody"] = json!(true);
+        }
+        Ok::<_,StatusCode>(response)
     }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
     Ok(private(result))
 }
@@ -637,14 +642,18 @@ fn dispatch_vault_custody(
             VaultAction::Test => VaultCustodyAction::Test,
             VaultAction::Invoke => VaultCustodyAction::Invoke,
         },
-        ship: envelope.ship.to_string(),
-        pilot: envelope.pilot.to_string(),
-        provider: envelope.provider.to_string(),
-        credential: envelope.credential.to_string(),
+        ship: envelope.ship.simple().to_string(),
+        pilot: envelope.pilot.simple().to_string(),
+        provider: envelope.provider.simple().to_string(),
+        credential: envelope.credential.simple().to_string(),
         binding_revision: envelope.binding_revision,
         operation: envelope.operation.clone(),
         nonce: envelope.nonce,
-        expires: envelope.expires,
+        // Gateway sessions use seconds; the broker protocol uses milliseconds.
+        expires: match envelope.expires.checked_mul(1000) {
+            Some(v) => v,
+            None => return Some(error(AmfUpstreamError::Denied)),
+        },
         intent: envelope.intent.0,
         payload,
     };

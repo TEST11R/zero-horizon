@@ -11,5 +11,19 @@ Current Ship membership and provider binding are checked before dispatch and bef
 The client is disabled by default, and the live runtime does not install it.
 The ssdb-grid laboratory worker is in 3c606a01e4844c8bc65aedb2280b39938f19ba4c (docs/T4-LAB-CREDENTIAL-WORKER.md).
 ssdb-grid lab broker admission layer: 9f4197e; confirmed-closure binding: b2c6828. Client payload limit is 16384 bytes (MAX_CUSTODY_PAYLOAD), matching the broker.
-Still required: a broker service connecting this socket protocol to that worker, connection of the Gateway tab, and a real provider if the owner configures one.
-Stage C 4.1/4.2 therefore remains partial.
+## Connected laboratory integration (2027-01-02)
+
+Gateway requests now use compact 32-character hexadecimal identifiers and millisecond expiry, as required by the ssdb-grid broker.
+The native runtime enables the client only when its private configuration contains the optional lab_vault_broker_socket.
+It refuses live data directories and sockets that are not private and owned by the same user.
+When enabled, the Gateway tab prepares a request, displays the exact request for approval, submits that same request once,
+and displays the result only after confirmed Vault closure.
+
+scripts/lab/start-stage-c-vault-lab.py starts the separate ssdb-lab-vault-broker recorder and broker processes and then the
+native Gateway. It reads both startup configurations as one JSON object from stdin. Approvals must already exist.
+
+Cross-repository rehearsal, after building both ssdb-grid binaries and the arcum-control test binary:
+    T4_GATEWAY_TEST_BINARY=<arcum-control test binary> cargo test --locked --offline -p ssdb-authority --lib broker_process_end_to_end -- --ignored --nocapture
+
+This rehearsal sends requests through the actual Gateway router in process, then through the separate broker, recorder and
+worker processes to a loopback stand-in provider. Live runtime remains disabled by default. A real provider is not configured.
