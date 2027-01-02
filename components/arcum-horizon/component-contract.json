@@ -1,0 +1,37 @@
+{
+  "notice": "AI work, NOT RELEASE, not independently reviewed by a human specialist.",
+  "schema": "arcum-horizon-component/1",
+  "component": "arcum-horizon",
+  "description": "Arcum Horizon global control plane (Master AMF + Arcum Auth perimeter coordinator)",
+  "arch": "aarch64",
+  "launch_spec": {
+    "version": 4,
+    "service_account": "arcum-horizon",
+    "state_dir": "/var/lib/zero-horizon/components/arcum-horizon/state",
+    "horizon_socket": "/run/zero/arcum-horizon/horizon.sock",
+    "health_socket": "/run/zero/arcum-horizon/health.sock",
+    "ssdb_connection": "/var/lib/zero-horizon/components/arcum-horizon/ssdb/connection",
+    "horizon_routes": [
+      "horizon:central.control",
+      "horizon:central.catalogue",
+      "horizon:central.zones",
+      "horizon:central.workforce"
+    ],
+    "memory_max_bytes": 536870912,
+    "cpu_quota_us": 100000,
+    "cpu_period_us": 100000,
+    "pids_max": 64,
+    "health_timeout_ms": 5000
+  },
+  "lifecycle": {
+    "operator_cli": "horizon-component-ctl",
+    "stage_activate": "horizon-component-ctl stage-activate <state-root> <artifact> <manifest.json> <sig.hex> <pinned-pubkey.hex> <ssdb-conn>",
+    "rollback": "horizon-component-ctl rollback <state-root>",
+    "drain_endpoint": "POST /v1/drain (over authenticated horizon_socket)",
+    "ready_endpoint": "GET /ready (over health_socket)",
+    "no_host_systemd_service": true,
+    "no_extra_tcp_ports": true,
+    "allowed_tcp_ports": [39443, 39444, 39445, 39446]
+  },
+  "zero_app_allowlist_note": "TEST11R/zero-app PR #1 is protected; add (\"arcum-horizon\", \"Arcum Horizon central control plane\") to KNOWN_COMPONENTS in crates/zero-core/src/component.rs upon owner approval."
+}
