@@ -518,7 +518,7 @@ class Panel:
         alive = rt.get("runtime_pid_alive")
         mini_ok = rt.get("systemd_active") == "active" and alive is not False and rt.get("ipc_socket_present")
         if rt.get("level") == "native":
-            boundary = "Zero-native broker boundary (CP167 reachable)"
+            boundary = "Zero-native broker boundary (runtime reported)"
         elif rt.get("level") == "host":
             boundary = "Host OS process boundary \u2014 not fully Zero-activated"
         else:
@@ -2259,7 +2259,7 @@ class ArchPanel(Panel):
         dv = self.durable_view()
         rt = self.runtime_status()
         if rt.get("level") == "native":
-            boundary = "Zero-native broker boundary (CP167 reachable)"
+            boundary = "Zero-native broker boundary (runtime reported)"
         elif rt.get("level") == "host":
             boundary = "Host OS process boundary (isolated-process Work Modules) - not fully Zero-activated"
         else:
@@ -2966,7 +2966,7 @@ function renderOverview(d){var rt=d.runtime||{},k=d.kpis||{},c=d.components||{};
  $("ov-comps").innerHTML=
  '<div class="card"><h3>Mini Horizon V2</h3><div class="role">Control Plane '+tag(m.healthy?"healthy":"degraded",m.healthy?"ok":"bad")+'</div>'+dl([["Runtime PID",m.runtime_pid],["PID alive",m.runtime_pid_alive],["systemd active",m.systemd_active],["systemd enabled",m.systemd_enabled],["IPC socket",m.ipc_socket],["IPC socket present",m.ipc_socket_present],["Admin IPC handshake",m.ipc_admin_handshake],["Durable snapshot",m.durable_present?"present (revision "+txt(m.durable_revision)+")":"none written yet"]])+'</div>'+
  '<div class="card"><h3>Zero Workload</h3><div class="role">Execution Boundary</div>'+dl([["Boundary",w.execution_boundary],["Mode",w.mode],["Requested mode",w.requested_mode],["Module worker binary",w.worker_binary_present],["Work modules",w.work_modules],["Task receipts",w.receipts]])+'</div>'+
- '<div class="card"><h3>Zero Security Core</h3><div class="role">Authority</div>'+dl([["Zero OS detected",s.zero_os_detected],["Fully Zero-activated",s.fully_zero_activated],["CP167 socket",s.cp167_socket],["CP167 reachable",s.cp167_reachable],["Auth boundary",s.auth_boundary],["Enrolled identities",s.enrolled_identities]])+'</div>';
+ '<div class="card"><h3>Zero Security Core</h3><div class="role">Authority</div>'+dl([["Zero OS detected",s.zero_os_detected],["Fully Zero-activated",s.fully_zero_activated],["CP167 socket",s.cp167_socket],["CP167 socket path present",s.cp167_reachable],["Auth boundary",s.auth_boundary],["Enrolled identities",s.enrolled_identities]])+'</div>';
  $("ov-infra").innerHTML=table([["Integration",function(r){return r.name;}],["State",function(r){return tag(r.state,"warn");},true],["Detail",function(r){return r.detail;}]],d.infrastructure||[],"No data");
  $("ptime").textContent=d.panel_time||"";}
 
@@ -3074,7 +3074,7 @@ function renderProviders(p){$("prov-boundary").innerHTML=tag(p.isolation_boundar
 
 function renderZeroOs(rt){
  var level=rt.level||"failed";
- var boundary=level==="native"?"Zero-native broker boundary (CP167 reachable)":level==="host"?"Host OS process boundary — NOT fully Zero-activated":"Failed closed / runtime unavailable";
+ var boundary=level==="native"?"Zero-native broker boundary (runtime reported)":level==="host"?"Host OS process boundary — NOT fully Zero-activated":"Failed closed / runtime unavailable";
  var warning=rt.zero_native===true&&rt.fully_zero_activated===true
   ?"Zero-native broker activation is reported by the runtime. This does not by itself qualify LSM enforcement, TPM, hardware isolation or production release."
   :level==="host"
@@ -3083,18 +3083,18 @@ function renderZeroOs(rt){
  $("zero-os-summary").innerHTML=dl([
   ["Runtime label",rt.label],["Requested mode",rt.requested_mode],["Effective mode",rt.mode],
   ["Activation state",rt.activation_state],["Zero OS detected",rt.zero_os_detected],
-  ["Fully Zero-activated",rt.fully_zero_activated],["CP167 broker reachable",rt.cp167_socket_present],
+  ["Fully Zero-activated",rt.fully_zero_activated],["CP167 socket path present",rt.cp167_socket_present],
   ["Runtime service",rt.systemd_active],["Runtime process alive",rt.runtime_pid_alive],
   ["Runtime PID",rt.runtime_pid],["Host",rt.hostname]
  ]);
  $("zero-os-boundary").textContent=boundary;
  $("zero-os-warning").textContent=warning;
  $("zero-os-kernel").textContent=level==="native"
-  ?"CP167 broker is reachable. Kernel LSM/BPF enforcement, TPM-backed anti-rollback, hardware isolation and specialist security review are separate qualifications."
+  ?"Zero-native activation is reported by the runtime; current CP167 broker reachability is not probed by this panel. Kernel LSM/BPF enforcement, TPM-backed anti-rollback, hardware isolation and specialist security review are separate qualifications."
   :level==="host"
    ?"Host OS process isolation only. Zero-native kernel enforcement is not active or claimed."
    :"Runtime/broker unavailable. Execution must remain fail-closed.";
- $("zero-os-storage").textContent="Data directory: "+(rt.data_dir||"unknown")+"; IPC socket: "+(rt.ipc_socket||"unknown")+" ("+(rt.ipc_socket_present?"present":"not present")+"); CP167 socket: "+(rt.cp167_socket||"unknown")+" ("+(rt.cp167_socket_present?"present":"not present")+"). SSDB GRID, ANP, AMF and remote federation are not qualified by this runtime status.";
+ $("zero-os-storage").textContent="Data directory: "+(rt.data_dir||"unknown")+"; IPC socket: "+(rt.ipc_socket||"unknown")+" ("+(rt.ipc_socket_present?"present":"not present")+"); CP167 socket: "+(rt.cp167_socket||"unknown")+" ("+(rt.cp167_socket_present?"present":"not present")+"). Socket path presence does not establish broker reachability or Zero-native qualification. SSDB GRID, ANP, AMF and remote federation are not qualified by this runtime status.";
 }
 
 function renderArcum(s){
