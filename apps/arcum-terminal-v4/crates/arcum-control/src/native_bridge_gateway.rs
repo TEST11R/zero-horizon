@@ -441,6 +441,18 @@ pub(super) async fn invoke(
     headers: HeaderMap,
     Json(q): Json<InvokeRequest>,
 ) -> Result<Response, StatusCode> {
+    let audit_account = auth.as_ref().map(|Extension(a)| a.clone());
+    let provider = q.provider_id;
+    let started = std::time::Instant::now();
+    let result = invoke_inner(State(s.clone()), auth, headers, Json(q)).await;
+    audit_gateway_request(s, audit_account, provider, "gateway.invoke", started, result).await
+}
+async fn invoke_inner(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<InvokeRequest>,
+) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     exact_origin(&s, &headers)?;
     tokio::task::spawn_blocking(move || {
@@ -497,6 +509,64 @@ pub(super) async fn invoke(
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
+// Persist only non-secret metadata for authenticated current Ship members.
+// The existing /v4/ship/mcp/logs route exposes these Ship-scoped records.
+// Unauthenticated requests do not create persistent rows.
+async fn audit_gateway_request(
+    s: Arc<NativeBridge>,
+    auth: Option<VerifiedAccount>,
+    provider: Uuid,
+    operation: &'static str,
+    started: std::time::Instant,
+    result: Result<Response, StatusCode>,
+) -> Result<Response, StatusCode> {
+    let Some(a) = auth else { return result };
+    let code = match &result {
+        Ok(response) => response.status(),
+        Err(code) => *code,
+    };
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let recorded = tokio::task::spawn_blocking(move || {
+        let Ok(ctx) = current(&s, &a) else { return false };
+        let Some(store) = s.connectors.as_ref() else { return false };
+        let Some(n) = now() else { return false };
+        let state = if code.is_success() {
+            "ok"
+        } else if matches!(
+            code,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::CONFLICT
+        ) {
+            "denied"
+        } else {
+            "error"
+        };
+        let log = arcum_domain::connectors::ConnectorInvocationLog {
+            id: Uuid::new_v4(),
+            ship_id: ctx.ship_id(),
+            pilot_id: ctx.user_id(),
+            pilot_kind: ctx.pilot_kind(),
+            connector_id: provider,
+            tool_name: format!("{operation}.http_{}", code.as_u16()),
+            status: state.into(),
+            latency_ms,
+            request_count: 0,
+            tokens_used: 0,
+            spend_cents: 0,
+            created_at: n,
+        };
+        store.record_invocation_log(&ctx, &log).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    if !recorded {
+        eprintln!("native bridge: Gateway audit record was not persisted for {operation}");
+        if code.is_success() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    result
+}
+
 fn same_provider_binding(
     a: &GatewayProviderBinding,
     b: &GatewayProviderBinding,
@@ -557,6 +627,18 @@ fn fenced_provider_call(
     Ok(value)
 }
 pub(super) async fn test_provider(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(q): Json<TestRequest>,
+) -> Result<Response, StatusCode> {
+    let audit_account = auth.as_ref().map(|Extension(a)| a.clone());
+    let started = std::time::Instant::now();
+    let result = test_provider_inner(State(s.clone()), auth, headers, axum::extract::Path(id), Json(q)).await;
+    audit_gateway_request(s, audit_account, id, "gateway.provider_test", started, result).await
+}
+async fn test_provider_inner(
     State(s): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
     headers: HeaderMap,

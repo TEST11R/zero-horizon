@@ -188,4 +188,39 @@ async fn gateway_vault_availability_in_process() {
             }
         }
     }
+    // Every authenticated Gateway test/invoke outcome is persisted without
+    // request parameters or credential material. The unauthenticated
+    // registration above creates no Gateway audit record.
+    let membership = fs::read_to_string(
+        root.0.join("ship/apps/ship/tables").join(format!("{MEMBERSHIP_TABLE}.json")),
+    ).unwrap();
+    let doc: Value = serde_json::from_str(&membership).unwrap();
+    let mut logs: Vec<arcum_domain::connectors::ConnectorInvocationLog> = doc["rows"]
+        .as_object().unwrap().values()
+        .filter_map(|row| {
+            let body = row["values"][2]["Text"].as_str()?;
+            serde_json::from_str::<arcum_domain::connectors::ConnectorInvocationLog>(body).ok()
+        }).collect();
+    logs.sort_by(|a,b| a.tool_name.cmp(&b.tool_name));
+    assert_eq!(logs.len(), 12);
+    for tool in [
+        "gateway.invoke.http_403",
+        "gateway.invoke.http_503",
+        "gateway.provider_test.http_403",
+        "gateway.provider_test.http_503",
+    ] {
+        assert_eq!(logs.iter().filter(|l| l.tool_name == tool).count(), 3, "{tool}");
+    }
+    for log in &logs {
+        assert_eq!(log.ship_id, ship);
+        assert_eq!(log.pilot_id, master);
+        assert_eq!(log.connector_id.to_string(), id);
+        assert_eq!(log.request_count, 0);
+    }
+    assert!(!membership.contains(FIXTURE));
+    post(&app, None, "/v4/gateway/invoke", json!({"provider_id":id,"params":{}}), StatusCode::UNAUTHORIZED).await;
+    let reopened = ShipConnectorStore::open(&routes, sr.scope, &sc).unwrap();
+    let ctx = ShipRuntimeRegistry::open(&routes, sr.scope, &sc).unwrap();
+    let member = ctx.select_member(master).unwrap();
+    assert_eq!(reopened.list_invocation_logs(&member, 100).unwrap().len(), 12);
 }
